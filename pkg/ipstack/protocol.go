@@ -14,14 +14,30 @@ import (
 // -----------------------------------------------------------------------------
 // Custom types representing the IP stack
 
+const (
+	routingStatic = 0
+	routingRIP = 1
+)
+// Represents the IP stack for a host
 type IPStack struct {
+	// the routing mode (static or RIP)
 	routingMode int
+	// a routing table mapping known networks (identified by their prefix) to a 
+	// table entry indicating how to send packets to that network (either an 
+	// interface on that network or next hop IP)
 	routingTable map[netip.Prefix]tableEntry
+	// for all interfaces of this host, maps each interface's name to
+	// a struct containing its metadata 
 	interfaces map[string]*interfaceInfo
+	// maps a protocol number to any register handler function for that protocol
 	handlers map[uint8]HandlerFunc
 
+	// neighbors to exchange RIP messages with (unused if routing mode is static)
 	ripNeighbors []netip.Addr
+	// rate at which to update RIP neighbors (unused if routing mode is static)
 	ripPeriodicUpdateRate time.Duration
+	// time period after which routes in the routing table expire if no
+	// RIP neighbor has shared information about it (unused if routing mode is static)
 	ripTimeoutThreshold time.Duration
 }
 
@@ -37,12 +53,12 @@ type interfaceInfo struct {
 											// for direct neighbors of the given interface
 }
 
-// Represents the information regarding a routing table entry
 const (
 	interfaceEntry = 0
 	staticHop = 1
 	learnedHop = 2
 )
+// Represents the information regarding a routing table entry
 type tableEntry struct {
 	cost int				// cost of the given route, used for RIP (-1 for a static hop)
 	entryType int			// type of the entry (either an interface or a next hop)
@@ -51,6 +67,7 @@ type tableEntry struct {
 }
 
 const maxPacketSize = 1400 // bytes
+const startTTL = 32
 
 
 // -----------------------------------------------------------------------------
@@ -58,6 +75,10 @@ const maxPacketSize = 1400 // bytes
 
 // Initializes an IP stack based on a parsed configuration file
 func InitIPStack(config *lnxconfig.IPConfig) (*IPStack, error) {
+	routingMode := routingStatic
+	if config.RoutingMode == lnxconfig.RoutingTypeRIP {
+		routingMode = routingRIP
+	}
 	routingTable := make(map[netip.Prefix]tableEntry)
 
 	// Find all information regarding interfaces
@@ -108,12 +129,10 @@ func InitIPStack(config *lnxconfig.IPConfig) (*IPStack, error) {
 			nextHop: dest,
 		}
 	}
-
-	// TODO: Run goroutine that will periodically check for route timeouts
 	
 	// Create the IP stack
 	stack := &IPStack {
-		routingMode: int(config.RoutingMode),
+		routingMode: routingMode,
 		routingTable: routingTable,
 		interfaces: interfaces,
 		handlers: make(map[uint8]HandlerFunc),
@@ -124,8 +143,12 @@ func InitIPStack(config *lnxconfig.IPConfig) (*IPStack, error) {
 
 	// Start listening on each interface
 	for _, interfaceInfo := range stack.interfaces {
-		go stack.interfaceListen(interfaceInfo.vlinkConn, interfaceInfo.addr)
+		go stack.interfaceListen(interfaceInfo)
 	}
+
+	// TODO: if RIP routing
+	// - run goroutine that will periodically send updates to neighbors
+	// - run goroutine that will periodically check for route timeouts
 
 	return stack, nil
 }
@@ -140,7 +163,7 @@ func (stack *IPStack) Send(dst netip.Addr, protocol uint8, msg []byte) (error) {
 	// Check if destination is ourself
 	if dst == sendInterface.addr {
 		if handler, exists := stack.handlers[protocol]; exists {
-			handler(stack, sendInterface.addr, dst, 32, msg)
+			handler(stack, sendInterface.addr, dst, startTTL, msg)
 		}
 		return nil
 	}
@@ -160,9 +183,9 @@ func (stack *IPStack) Send(dst netip.Addr, protocol uint8, msg []byte) (error) {
 			ID:       	0,
 			Flags:    	0,
 			FragOff:  	0,
-			TTL:      	32,
+			TTL:      	startTTL,
 			Protocol: 	int(protocol),
-			Checksum: 	0, // is 0 until checksum is computed
+			Checksum: 	0, // must be 0 until checksum is computed
 			Src:      	sendInterface.addr,
 			Dst:      	dst,
 			Options:  	[]byte{},
@@ -203,7 +226,7 @@ func RIPProtocolHandler(stack *IPStack, src netip.Addr, dst netip.Addr, ttl int,
 // Private helper functions
 
 // Sends the given message (must be less than 1380 bytes long) as a single UDP packet
-// to the given final destnation via the given interface
+// to the given final destination via the given interface
 func sendPacket(ipHdr *ipv4header.IPv4Header, msg []byte, 
 				sendInterface *interfaceInfo, sendAddr netip.Addr) (error) {
 	headerBytes, err := ipHdr.Marshal()
@@ -221,11 +244,11 @@ func sendPacket(ipHdr *ipv4header.IPv4Header, msg []byte,
 
 	bytesToSend := make([]byte, 0, len(headerBytes) + len(msg))
 	bytesToSend = append(bytesToSend, headerBytes...)
-	bytesToSend = append(bytesToSend, []byte(msg)...)
+	bytesToSend = append(bytesToSend, msg...)
 
 	udpSendAddr, exists := sendInterface.neighbors[sendAddr]
 	if !exists {
-		return fmt.Errorf("could not send packet: no known link layer address for %s", sendAddr.String())
+		return fmt.Errorf("could not send packet: no known virtual link layer address for %s", sendAddr.String())
 	}
 	_, err = sendInterface.vlinkConn.WriteToUDP(bytesToSend, udpSendAddr)
 	if err != nil {
@@ -237,16 +260,9 @@ func sendPacket(ipHdr *ipv4header.IPv4Header, msg []byte,
 // For a given IP, consults the routing table to find the IP address to send
 // to and the interface via which to send the IP packet
 func (stack *IPStack) consultTable(addr netip.Addr) (netip.Addr, *interfaceInfo, error) {
-	longestPrefixLen := -1
 	sendAddr := addr 
-	var entryMatch *tableEntry = nil
-	for prefix, entry := range stack.routingTable {
-		if prefix.Contains(addr) && prefix.Bits() > longestPrefixLen {
-			entryMatch = &entry
-			longestPrefixLen = prefix.Bits()
-		}
-	}
-	if entryMatch == nil {
+	entryMatch, found := stack.findClosestMatch(addr)
+	if !found {
 		return netip.Addr{}, nil, fmt.Errorf(
 			"could not find an entry within the routing table matching the IP %s", 
 			addr.String(),
@@ -256,32 +272,54 @@ func (stack *IPStack) consultTable(addr netip.Addr) (netip.Addr, *interfaceInfo,
 	// Only found an next hop IP, need to find the interface to send by
 	if entryMatch.entryType != interfaceEntry {
 		sendAddr = entryMatch.nextHop
-		longestPrefixLen := -1
-		for prefix, entry := range stack.routingTable {
-			if prefix.Contains(sendAddr) && prefix.Bits() > longestPrefixLen && entry.entryType == interfaceEntry {
-				entryMatch = &entry
-				longestPrefixLen = prefix.Bits()
-			}
-		}
-		if entryMatch.entryType != interfaceEntry {
+		entryMatch, found = stack.findClosestMatch(sendAddr)
+		if !found || entryMatch.entryType != interfaceEntry {
 			return netip.Addr{}, nil, fmt.Errorf(
-				"could not find an interface within the routing table matching the IP %s", 
-				addr.String(),
+				"could not find an interface within the routing table matching the next hop IP %s for IP %s", 
+				sendAddr.String(), addr.String(),
 			)
 		}
 	}
 
-	return sendAddr, stack.interfaces[entryMatch.interfaceName], nil
+	interfaceInfo, exists := stack.interfaces[entryMatch.interfaceName]
+	if !exists {
+		return netip.Addr{}, nil, fmt.Errorf(
+			"could not find an interface with the name \"%s\" corresponding to routing table entry",
+			entryMatch.interfaceName,
+		)
+	}
+	return sendAddr, interfaceInfo, nil
 }
 
+// Finds the entry in the routing table with the longest prefix match with the 
+// given address, returning a boolean if one was found, along with said entry if so
+func (stack *IPStack) findClosestMatch(addr netip.Addr) (tableEntry, bool) {
+	longestPrefixLen := -1
+	var entryMatch tableEntry
+	for prefix, entry := range stack.routingTable {
+		if prefix.Contains(addr) && prefix.Bits() > longestPrefixLen {
+			entryMatch = entry
+			longestPrefixLen = prefix.Bits()
+		}
+	}
+	return entryMatch, longestPrefixLen >= 0
+}
+
+
 // Listens on a given interface, processing any received IP packets
-func (stack *IPStack) interfaceListen(udpConn *net.UDPConn, interfaceIP netip.Addr) {
+func (stack *IPStack) interfaceListen(interfaceInfo *interfaceInfo) {
+messageLoop:
 	for {
 		buffer := make([]byte, maxPacketSize)
 
-		numRead, _, err := udpConn.ReadFromUDP(buffer)
+		numRead, _, err := interfaceInfo.vlinkConn.ReadFromUDP(buffer)
 		if err != nil {
 			fmt.Println("Error reading from UDP socket:", err)
+			continue
+		}
+
+		// Ignore any received messages if the interface is disabled
+		if !interfaceInfo.enabled {
 			continue
 		}
 
@@ -303,23 +341,30 @@ func (stack *IPStack) interfaceListen(udpConn *net.UDPConn, interfaceIP netip.Ad
 			fmt.Printf("Received IP packet whose a declared length (%d) does not match its actual length (%d), dropping...\n", ipHdr.TotalLen, numRead)
 			continue
 		}
+		if ipHdr.TTL == 0 {
+			fmt.Println("Received IP packet with TTL of 0, dropping...")
+			continue
+		}
+		ipHdr.TTL -= 1
 		
 		msg := buffer[headerSize:numRead]
 
-		// Destination is interface, find handler to process packet
-		if ipHdr.Dst == interfaceIP {
-			if handler, exists := stack.handlers[uint8(ipHdr.Protocol)]; exists {
-				handler(stack, ipHdr.Src, ipHdr.Dst, ipHdr.TTL, msg)
+		// Destination is this host (any of its interfaces), find handler to process packet
+		for _, hostInterface := range stack.interfaces {
+			if ipHdr.Dst == hostInterface.addr {
+				if handler, exists := stack.handlers[uint8(ipHdr.Protocol)]; exists {
+					handler(stack, ipHdr.Src, ipHdr.Dst, ipHdr.TTL, msg)
+				}
+				continue messageLoop
 			}
-			continue
 		}
 
 		// Otherwise, need to forward packet to next hop
-		ipHdr.TTL -= 1
 		ipHdr.Checksum = 0 // reset checksum to be recomputed
 		sendAddr, sendInterface, err := stack.consultTable(ipHdr.Dst)
 		if err != nil {
 			fmt.Printf("Error forwarding packet: %v", err)
+			continue
 		}
 		err = sendPacket(ipHdr, msg, sendInterface, sendAddr)
 		if err != nil {
