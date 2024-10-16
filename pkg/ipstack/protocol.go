@@ -1,8 +1,11 @@
 package ipstack
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"ip/pkg/lnxconfig"
+	"math/bits"
 	"net"
 	"net/netip"
 	"time"
@@ -60,10 +63,11 @@ const (
 )
 // Represents the information regarding a routing table entry
 type tableEntry struct {
-	cost int				// cost of the given route, used for RIP (-1 for a static hop)
 	entryType int			// type of the entry (either an interface or a next hop)
 	interfaceName string	// the entry's interface's name
 	nextHop netip.Addr		// the entry's address of the next hop
+	cost int				// cost of the given route, used for RIP (-1 for a static hop)
+	lastUpdate time.Time 	// time of last update from RIP neighbor (for a learned hop)
 }
 
 const maxPacketSize = 1400 // bytes
@@ -146,9 +150,12 @@ func InitIPStack(config *lnxconfig.IPConfig) (*IPStack, error) {
 		go stack.interfaceListen(interfaceInfo)
 	}
 
-	// TODO: if RIP routing
-	// - run goroutine that will periodically send updates to neighbors
-	// - run goroutine that will periodically check for route timeouts
+	// If we are a router, set up for RIP protocol
+	if routingMode == routingRIP {
+		go stack.updateNeighbors()
+		go stack.removeTimedOutRoutes()
+		// TODO: also send rip requests to all neighbors (responses will be handled by handler)
+	}
 
 	return stack, nil
 }
@@ -217,13 +224,37 @@ func TestProtocolHandler(stack *IPStack, src netip.Addr, dst netip.Addr, ttl int
 	)
 }
 
+// Struct representation of a RIP protocol message
+const (
+	ripHeaderSize = 4
+	ripEntrySize = 12
+)
+type ripMessage struct {
+	command uint16
+	numEntries uint16
+	entries []ripMessageEntry
+}
+type ripMessageEntry struct {
+	cost uint32
+	network netip.Prefix 	// (de)serialized to/from uint32 byte representation of address/mask
+}
+
 // A handler for RIP protocol packets
 func RIPProtocolHandler(stack *IPStack, src netip.Addr, dst netip.Addr, ttl int, msg []byte) {
 	// TODO: implement
+	//  - deserialize message to RIP struct
+	//  - if message is a request, send back to source a RIP message with entire routing table
+	//     - for sent table, must use split horizon with poisoned reverse
+	//  - if message is a response, update table appropriately (use lecture pseudocode)
+	//    - if table updates, then send RIP message with *only what changed* (triggered update) to RIP neighbors
+	// 		- for sent update, must use split horizon with poisoned revers
 }
 
+
+// TODO: add IPStack methods for REPL
+
 // -----------------------------------------------------------------------------
-// Private helper functions
+// Private helper functions for routing
 
 // Sends the given message (must be less than 1380 bytes long) as a single UDP packet
 // to the given final destination via the given interface
@@ -382,4 +413,87 @@ func findChecksum(b []byte) uint16 {
 // current checksum value stored in the header
 func validateChecksum(b []byte, checksumFromHeader uint16) bool {
 	return header.Checksum(b, checksumFromHeader) == checksumFromHeader
+}
+
+// -----------------------------------------------------------------------------
+// Private helper functions for RIP
+
+// Serializes a RIP message to a slice of bytes
+func (msg *ripMessage) serialize() ([]byte, error) {
+	msgBuf := new(bytes.Buffer)
+	err := binary.Write(msgBuf, binary.BigEndian, msg.command)
+	if err != nil {
+		return nil, err
+	}
+	err = binary.Write(msgBuf, binary.BigEndian, msg.numEntries)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, entry := range msg.entries {
+		err = binary.Write(msgBuf, binary.BigEndian, entry.cost)
+		if err != nil {
+			return nil, err
+		}
+		err = binary.Write(msgBuf, binary.BigEndian, entry.network.Addr().As4())
+		if err != nil {
+			return nil, err
+		}
+		prefix := ^uint32(0) << (32 - entry.network.Bits())
+		err = binary.Write(msgBuf, binary.BigEndian, prefix)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return msgBuf.Bytes(), nil
+}
+
+func deserializeRIPMessage(msgBuf []byte) (*ripMessage, error) {
+	if len(msgBuf) < ripHeaderSize {
+		return nil, fmt.Errorf("received RIP message with a length of %d bytes, must be at least %d bytes", len(msgBuf), ripHeaderSize)
+	}
+	command := uint16(binary.BigEndian.Uint16(msgBuf[:2]))
+	numEntries := uint16(binary.BigEndian.Uint16(msgBuf[2:4]))
+
+	expectedLen := ripHeaderSize + ripEntrySize * int(numEntries)
+	if len(msgBuf) != expectedLen {
+		return nil, fmt.Errorf(
+			"received RIP message with an expected length of %d bytes having " + 
+			"%d entries, instead has a length of %d bytes", 
+			expectedLen, numEntries, len(msgBuf),
+		)
+	}
+
+	entries := make([]ripMessageEntry, 0, numEntries)
+	for i := ripHeaderSize; i < expectedLen; i += ripEntrySize {
+		addrBytes := msgBuf[i+4:i+8]
+		maskBytes := msgBuf[i+8:i+12]
+
+		addr := netip.AddrFrom4([4]byte{addrBytes[0], addrBytes[1], addrBytes[2], addrBytes[3]})
+		maskBits := bits.OnesCount8(maskBytes[0]) + bits.OnesCount8(maskBytes[1]) + 
+					bits.OnesCount8(maskBytes[2]) + bits.OnesCount8(maskBytes[3])
+
+		entries = append(entries, ripMessageEntry{
+			cost: uint32(binary.BigEndian.Uint32(msgBuf[i:i+4])),
+			network: netip.PrefixFrom(addr, maskBits),
+		})
+	}
+
+	return &ripMessage{
+		command: command,
+		numEntries: numEntries,
+		entries: entries,
+	}, nil
+}
+
+// Will periodically update any RIP neighbors with the contents of
+// the entire table
+func (stack *IPStack) updateNeighbors() {
+	// TODO: implement, use stack.ripNeighbors and stack.ripPeriodicUpdateRate
+}
+
+// Will periodically check the routing table for any routes
+// that have not been updated since the last check
+func (stack *IPStack) removeTimedOutRoutes() {
+	// TODO implement, use stack.ripTimeoutThreshold
 }
