@@ -1,14 +1,14 @@
 package main
 
 import (
-	"bufio"
+	// "bufio"
 	"flag"
 	"fmt"
 	"ip/pkg/ipstack"
 	"ip/pkg/lnxconfig"
-	"net/netip"
+	// "net/netip"
 	"os"
-	"regexp"
+	// "regexp"
 )
 
 func main() {
@@ -33,29 +33,30 @@ func main() {
 	stack.RegisterRecvHandler(ipstack.TestProtocolNum, ipstack.TestProtocolHandler)
 	stack.RegisterRecvHandler(ipstack.RIPProtocolNum, ipstack.RIPProtocolHandler)
 
-	regexpSend := regexp.MustCompile(`^send\s+(\d+\.\d+\.\d+\.\d+)\s+(.+)$`)
+	// regexpSend := regexp.MustCompile(`^send\s+(\d+\.\d+\.\d+\.\d+)\s+(.+)$`)
 
-	reader := bufio.NewReader(os.Stdin)
-	for {
-		fmt.Print("> ")
-        input, err := reader.ReadString('\n')
-        if err != nil {
-            break
-        }
-		input = input[:len(input)-1] // remove trailing newline
+	// reader := bufio.NewReader(os.Stdin)
+	// for {
+	// 	fmt.Print("> ")
+	// 	input, err := reader.ReadString('\n')
+	// 	if err != nil {
+	// 		break
+	// 	}
+	// 	input = input[:len(input)-1] // remove trailing newline
 
-        if match := regexpSend.FindStringSubmatch(input); match != nil {
-			dstAddr, err := netip.ParseAddr(match[1])
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error parsing destination address: %v\n", err)
-				continue
-			}
-			err = stack.Send(dstAddr, ipstack.TestProtocolNum, []byte(match[2]))
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error sending message: %v\n", err)
-			}
-		} else {
-			fmt.Fprintf(os.Stderr, "Invalid command: %s\n", input)
-		}
-    }
+	// 	if match := regexpSend.FindStringSubmatch(input); match != nil {
+	// 		dstAddr, err := netip.ParseAddr(match[1])
+	// 		if err != nil {
+	// 			fmt.Fprintf(os.Stderr, "Error parsing destination address: %v\n", err)
+	// 			continue
+	// 		}
+	// 		err = stack.Send(dstAddr, ipstack.TestProtocolNum, []byte(match[2]))
+	// 		if err != nil {
+	// 			fmt.Fprintf(os.Stderr, "Error sending message: %v\n", err)
+	// 		}
+	// 	} else {
+	// 		fmt.Fprintf(os.Stderr, "Invalid command: %s\n", input)
+	// 	}
+	// }
+	stack.REPL()
 }
