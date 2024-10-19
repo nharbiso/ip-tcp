@@ -1,15 +1,14 @@
 package main
 
 import (
-	// "bufio"
+	"bufio"
 	"flag"
 	"fmt"
 	"ip/pkg/ipstack"
 	"ip/pkg/lnxconfig"
-
-	// "net/netip"
+	"net/netip"
 	"os"
-	// "regexp"
+	"strings"
 )
 
 func main() {
@@ -33,30 +32,68 @@ func main() {
 	}
 	stack.RegisterRecvHandler(ipstack.TestProtocolNum, ipstack.TestProtocolHandler)
 
-	stack.REPL()
-	// regexpSend := regexp.MustCompile(`^send\s+(\d+.\d+.\d+.\d+)\s+(.+)$`)
+	scanner := bufio.NewReader(os.Stdin)
+	for {
+		input, err := scanner.ReadString('\n')
+		if err != nil {
+			break
+		}
+		input = input[:len(input)-1] // remove trailing newline
 
-	// reader := bufio.NewReader(os.Stdin)
-	// for {
-	// 	fmt.Print("> ")
-	//     input, err := reader.ReadString('\n')
-	//     if err != nil {
-	//         break
-	//     }
-	// 	input = input[:len(input)-1] // remove trailing newline
-
-	//     if match := regexpSend.FindStringSubmatch(input); match != nil {
-	// 		dstAddr, err := netip.ParseAddr(match[1])
-	// 		if err != nil {
-	// 			fmt.Fprintf(os.Stderr, "Error parsing destination address: %v\n", err)
-	// 			continue
-	// 		}
-	// 		err = stack.Send(dstAddr, ipstack.TestProtocolNum, []byte(match[2]))
-	// 		if err != nil {
-	// 			fmt.Fprintf(os.Stderr, "Error sending message: %v\n", err)
-	// 		}
-	// 	} else {
-	// 		fmt.Fprintf(os.Stderr, "Invalid command: %s\n", input)
-	// 	}
-	// }
+		// Handle inputted command
+		cmd := strings.Split(input, " ")
+		if cmd[0] == "li" {
+			if len(cmd) != 1 {
+				fmt.Println("Usage: li")
+			} else {
+				stack.PrintInterfaces()
+			}
+		} else if cmd[0] == "ln" {
+			if len(cmd) != 1 {
+				fmt.Println("Usage: ln")
+			} else {
+				stack.PrintNeighbors()
+			}
+		} else if cmd[0] == "lr" {
+			if len(cmd) != 1 {
+				fmt.Println("Usage: lr")
+			} else {
+				stack.PrintRoutes()
+			}
+		} else if cmd[0] == "down" {
+			if len(cmd) != 2 {
+				fmt.Println("Usage: down <ifname>")
+			} else {
+				err := stack.DisableInterface(cmd[1])
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error: %v", err)
+				}
+			}
+		} else if cmd[0] == "up" {
+			if len(cmd) != 2 {
+				fmt.Println("Usage: up <ifname>")
+			} else {
+				err := stack.EnableInterface(cmd[1])
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error: %v", err)
+				}
+			}
+		} else if cmd[0] == "send" {
+			if len(cmd) < 2 {
+				fmt.Println("Usage: send <dst IP> <message>")
+			} else {
+				dstAddr, err := netip.ParseAddr(cmd[1])
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing destination address: %v\n", err)
+					continue
+				}
+				err = stack.Send(dstAddr, ipstack.TestProtocolNum, []byte(strings.Join(cmd[2:], " ")))
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error sending message: %v\n", err)
+				}
+			}
+		} else {
+			fmt.Printf("Invalid command: %s\n", input)
+		}
+	}
 }
