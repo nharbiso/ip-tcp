@@ -66,7 +66,7 @@ func main() {
 			} else {
 				err := stack.DisableInterface(cmd[1])
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error: %v", err)
+					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				}
 			}
 		} else if cmd[0] == "up" {
@@ -75,7 +75,7 @@ func main() {
 			} else {
 				err := stack.EnableInterface(cmd[1])
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error: %v", err)
+					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				}
 			}
 		} else if cmd[0] == "send" {

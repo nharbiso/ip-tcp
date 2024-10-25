@@ -197,12 +197,30 @@ func InitIPStack(config *lnxconfig.IPConfig) (*IPStack, error) {
 
 // Sends a packet of a given protocol containing the given message to the destination IP address
 func (stack *IPStack) Send(dst netip.Addr, protocol uint8, msg []byte) error {
+	if(len(msg) > maxPacketSize - ipv4header.HeaderLen) {
+		return fmt.Errorf(
+			"could not send packet: length of message (%d) exceeded maximum number of bytes (%d)", 
+			len(msg), maxPacketSize - ipv4header.HeaderLen,
+		)
+	}
+
+	if protocol != RIPProtocolNum {
+		// for RIP updates, table will already be locked as sent entries
+		// will contain routing table contents
+		stack.routingTableMutex.RLock()
+	}
 	sendAddr, sendInterface, err := stack.consultTable(dst)
 	if err != nil {
 		return err
 	}
+	if protocol != RIPProtocolNum {
+		stack.routingTableMutex.RUnlock()
+	}
 
 	if atomic.LoadUint32(&sendInterface.enabled) == 0 {
+		if protocol == RIPProtocolNum {
+			return nil // silently error for RIP updates
+		}
 		return fmt.Errorf("could not send packet: interface %s is disabled", sendInterface.name)
 	}
 
@@ -214,13 +232,6 @@ func (stack *IPStack) Send(dst netip.Addr, protocol uint8, msg []byte) error {
 		}
 		stack.handlersMutex.RUnlock()
 		return nil
-	}
-
-	if(len(msg) > maxPacketSize - ipv4header.HeaderLen) {
-		return fmt.Errorf(
-			"could not send packet: length of message (%d) exceeded maximum number of bytes (%d)", 
-			len(msg), maxPacketSize - ipv4header.HeaderLen,
-		)
 	}
 
 	ipHdr := &ipv4header.IPv4Header{
@@ -267,8 +278,8 @@ const (
 	ripHeaderSize = 4
 	ripEntrySize  = 12
 
-	ripInf = 16
-	maxEntries = 64
+	ripInf 		  = 16
+	maxEntries    = 64
 
 	ripRequest	  = 1
 	ripResponse	  = 2
@@ -335,13 +346,15 @@ func RIPProtocolHandler(stack *IPStack, src netip.Addr, dst netip.Addr, ttl int,
 		}
 
 		// Send triggered update with updated entries to neighbors
-		for _, neighbor := range stack.ripNeighbors {
-			err := stack.sendRIPUpdate(neighbor, updatedEntries)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, 
-					"Error: could not send RIP update to neighbor %s: %v\n", 
-					neighbor.String(), err,
-				)
+		if len(updatedEntries) > 0 {
+			for _, neighbor := range stack.ripNeighbors {
+				err := stack.sendRIPUpdate(neighbor, updatedEntries)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, 
+						"Error: could not send RIP update to neighbor %s: %v\n", 
+						neighbor.String(), err,
+					)
+				}
 			}
 		}
 		stack.routingTableMutex.Unlock()
@@ -440,6 +453,7 @@ func sendPacket(ipHdr *ipv4header.IPv4Header, msg []byte,
 
 // For a given IP, consults the routing table to find the IP address to send
 // to and the interface via which to send the IP packet
+// The routing table's mutex *must* be read-locked before calling
 func (stack *IPStack) consultTable(addr netip.Addr) (netip.Addr, *interfaceInfo, error) {
 	sendAddr := addr
 	entryMatch, found := stack.findClosestMatch(addr)
@@ -474,6 +488,7 @@ func (stack *IPStack) consultTable(addr netip.Addr) (netip.Addr, *interfaceInfo,
 
 // Finds the entry in the routing table with the longest prefix match with the
 // given address, returning a boolean if one was found, along with said entry if so
+// The routing table's mutex *must* be read-locked before calling
 func (stack *IPStack) findClosestMatch(addr netip.Addr) (*tableEntry, bool) {
 	longestPrefixLen := -1
 	var entryMatch *tableEntry
@@ -545,12 +560,12 @@ messageLoop:
 		ipHdr.Checksum = 0 // reset checksum to be recomputed
 		sendAddr, sendInterface, err := stack.consultTable(ipHdr.Dst)
 		if err != nil {
-			fmt.Printf("Error forwarding packet: %v", err)
+			fmt.Printf("Could not forward packet: %v, dropping...\n", err)
 			continue
 		}
 		err = sendPacket(ipHdr, msg, sendInterface, sendAddr)
 		if err != nil {
-			fmt.Printf("Error forwarding packet: %v", err)
+			fmt.Printf("Could not forward packet: %v, dropping...\n", err)
 		}
 	}
 }
@@ -671,6 +686,7 @@ func deserializeRIPMsg(msgBuf []byte) (*ripMessage, error) {
 }
 
 // Will update a given RIP neighbor with the contents of the given table
+// The routing table's mutex *must* be read-locked before calling
 func (stack *IPStack) sendRIPUpdate(dst netip.Addr, routeTable map[netip.Prefix]*tableEntry) error {
 	ripEntries := make([]ripMessageEntry, 0, len(routeTable))
 	for network, entry := range routeTable {
@@ -730,11 +746,13 @@ func (stack *IPStack) removeTimedOutRoutes() {
 				timedOut[network] = entry
 			}
 		}
-
-		for _, neighbor := range stack.ripNeighbors {
-			err := stack.sendRIPUpdate(neighbor, timedOut)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: could not send triggered timed-out RIP update to neighbor: %v\n", err)
+		
+		if len(timedOut) > 0 {
+			for _, neighbor := range stack.ripNeighbors {
+				err := stack.sendRIPUpdate(neighbor, timedOut)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error: could not send triggered timed-out RIP update to neighbor: %v\n", err)
+				}
 			}
 		}
 
