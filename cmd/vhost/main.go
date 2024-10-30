@@ -11,6 +11,13 @@ import (
 	"strings"
 )
 
+const usageStr = "exit\t\t\tTerminate this program\n" + 
+				 "li\t\t\tList interfaces\n" + 
+				 "lr\t\t\tList routes\n" + 
+				 "up <ifname>\t\tEnable an interface\n" + 
+				 "down <ifname>\t\tDisable an interface\n" +
+				 "send <dst IP> <message>\tSend test packet\n"
+
 func main() {
 	configFile := flag.String("config", "", "<config file>")
 	flag.Parse()
@@ -42,7 +49,19 @@ func main() {
 
 		// Handle inputted command
 		cmd := strings.Split(input, " ")
-		if cmd[0] == "li" {
+		if cmd[0] == "help" {
+			if len(cmd) != 1 {
+				fmt.Println("Usage: help")
+			} else {
+				fmt.Print(usageStr)
+			}
+		} else if cmd[0] == "exit" {
+			if len(cmd) != 1 {
+				fmt.Println("Usage: exit")
+			} else {
+				break
+			}
+		} else if cmd[0] == "li" {
 			if len(cmd) != 1 {
 				fmt.Println("Usage: li")
 			} else {
@@ -94,6 +113,7 @@ func main() {
 			}
 		} else {
 			fmt.Printf("Invalid command: %s\n", input)
+			fmt.Printf("Available commands:\n%s", usageStr)
 		}
 	}
 }
