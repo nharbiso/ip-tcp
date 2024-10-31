@@ -416,6 +416,22 @@ func (stack *IPStack) EnableInterface(ifaceName string) error {
 	return nil
 }
 
+func (stack *IPStack) GetInterfaces() []string {
+	ifnames := make([]string, 0, len(stack.interfaces))
+	for ifname := range stack.interfaces {
+		ifnames = append(ifnames, ifname)
+	}
+	return ifnames
+}
+
+func (stack *IPStack) GetInterfaceIP(ifname string) (netip.Addr, error) {
+	interfaceInfo, exists := stack.interfaces[ifname]
+	if !exists {
+		return netip.Addr{}, fmt.Errorf("interface %s does not exist", ifname)
+	}
+	return interfaceInfo.addr, nil
+}
+
 // -----------------------------------------------------------------------------
 // Private helper functions for routing
 

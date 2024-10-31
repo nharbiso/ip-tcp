@@ -3,6 +3,7 @@ package tcpstack
 import (
 	"encoding/binary"
 	"net/netip"
+	"strings"
 
 	"github.com/google/netstack/tcpip/header"
 )
@@ -15,11 +16,7 @@ const (
 )
 
 // Build a TCPFields struct from the TCP byte array
-//
-// NOTE: the netstack package might have other options for parsing the header
-// that you may like better--this example is most similar to our other class
-// examples.  Your mileage may vary!
-func ParseTCPHeader(b []byte) header.TCPFields {
+func parseTCPHeader(b []byte) header.TCPFields {
 	td := header.TCP(b)
 	return header.TCPFields{
 		SrcPort:    td.SourcePort(),
@@ -42,7 +39,7 @@ func ParseTCPHeader(b []byte) header.TCPFields {
 //
 // For more details, see the "Checksum" component of RFC9293 Section 3.1,
 // https://www.rfc-editor.org/rfc/rfc9293.txt
-func ComputeTCPChecksum(tcpHdr *header.TCPFields,
+func computeTCPChecksum(tcpHdr *header.TCPFields,
 	sourceIP netip.Addr, destIP netip.Addr, payload []byte) uint16 {
 
 	// Fill in the pseudo header
@@ -75,4 +72,28 @@ func ComputeTCPChecksum(tcpHdr *header.TCPFields,
 	// which seems to be the convention of the checksum algorithm
 	// in the netstack package's implementation
 	return fullChecksum ^ 0xffff
+}
+
+// Pretty-print TCP flags value as a string
+func tcpFlagsToString(flags uint8) string {
+	strMap := map[uint8]string{
+		header.TCPFlagAck: "ACK",
+		header.TCPFlagFin: "FIN",
+		header.TCPFlagPsh: "PSH",
+		header.TCPFlagRst: "RST",
+		header.TCPFlagSyn: "SYN",
+		header.TCPFlagUrg: "URG",
+	}
+
+	matches := make([]string, 0)
+
+	for b, str := range strMap {
+		if (b & flags) == b {
+			matches = append(matches, str)
+		}
+	}
+
+	ret := strings.Join(matches, "+")
+
+	return ret
 }
