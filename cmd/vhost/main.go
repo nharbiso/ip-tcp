@@ -6,17 +6,22 @@ import (
 	"fmt"
 	"ip/pkg/ipstack"
 	"ip/pkg/lnxconfig"
+	"ip/pkg/tcpstack"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 )
 
-const usageStr = "exit\t\t\tTerminate this program\n" + 
-				 "li\t\t\tList interfaces\n" + 
-				 "lr\t\t\tList routes\n" + 
-				 "up <ifname>\t\tEnable an interface\n" + 
-				 "down <ifname>\t\tDisable an interface\n" +
-				 "send <dst IP> <message>\tSend test packet\n"
+const usageStr = "exit\t\t\tTerminate this program\n" +
+	"li\t\t\tList interfaces\n" +
+	"lr\t\t\tList routes\n" +
+	"up <ifname>\t\tEnable an interface\n" +
+	"down <ifname>\t\tDisable an interface\n" +
+	"send <dst IP> <message>\tSend test packet\n" +
+	"a <port>\t\tCreate a TCP listener\n" +
+	"c <vip> <port>\t\tCreate a TCP connection\n" +
+	"ls\t\t\tList sockets\n"
 
 func main() {
 	configFile := flag.String("config", "", "<config file>")
@@ -38,6 +43,12 @@ func main() {
 		os.Exit(1)
 	}
 	stack.RegisterRecvHandler(ipstack.TestProtocolNum, ipstack.TestProtocolHandler)
+
+	tcpStack, err := tcpstack.InitTCPStack(stack)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error initializing TCP stack: %v", err)
+		os.Exit(1)
+	}
 
 	scanner := bufio.NewReader(os.Stdin)
 	for {
@@ -111,7 +122,58 @@ func main() {
 					fmt.Fprintf(os.Stderr, "Error sending message: %v\n", err)
 				}
 			}
-		} else {
+		} else if cmd[0] == "a" {
+			if len(cmd) != 2 {
+				fmt.Println("Usage: a <port>")
+			} else {
+				port, err := strconv.ParseUint(cmd[1], 10, 16)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing port number: %v\n", err)
+					continue
+				}
+				listener, err := tcpStack.Listen(uint16(port))
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error creating TCP listener: %v\n", err)
+				} else {
+					go func() {
+						for {
+							_, err := listener.Accept()
+							if err != nil {
+								fmt.Fprintf(os.Stderr, "Error accepting connection: %v\n", err)
+								break
+							}
+						}
+					}()
+				}
+			}
+		} else if cmd[0] == "c" {
+			if len(cmd) != 3 {
+				fmt.Println("Usage: c <vip> <port>")
+			} else {
+				vip, err := netip.ParseAddr(cmd[1])
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing VIP: %v\n", err)
+					continue
+				}
+				port, err := strconv.ParseUint(cmd[2], 10, 16)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing port number: %v\n", err)
+					continue
+				}
+				_, err = tcpStack.Connect(vip, uint16(port))
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error creating TCP connection: %v\n", err)
+					break
+				}
+			}
+		} else if cmd[0] == "ls" {
+			if len(cmd) != 1 {
+				fmt.Println("Usage: ls")
+			} else {
+				fmt.Printf("SID\tLAddr LPort\tRAddr RPort\tStatus\n")
+				tcpStack.PrintSockets()
+			}
+		} else { // TODO: s (send on socket), r (receive on socket), cl (close a socket), sf (send file), rf (receive file)
 			fmt.Printf("Invalid command: %s\n", input)
 			fmt.Printf("Available commands:\n%s", usageStr)
 		}

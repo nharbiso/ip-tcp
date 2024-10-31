@@ -11,12 +11,12 @@ import (
 	"strings"
 )
 
-const usageStr = "exit\t\t\tTerminate this program\n" + 
-				 "li\t\t\tList interfaces\n" + 
-				 "lr\t\t\tList routes\n" + 
-				 "up <ifname>\t\tEnable an interface\n" + 
-				 "down <ifname>\t\tDisable an interface\n" +
-				 "send <dst IP> <message>\tSend test packet\n"
+const usageStr = "exit\t\t\tTerminate this program\n" +
+	"li\t\t\tList interfaces\n" +
+	"lr\t\t\tList routes\n" +
+	"up <ifname>\t\tEnable an interface\n" +
+	"down <ifname>\t\tDisable an interface\n" +
+	"send <dst IP> <message>\tSend test packet\n"
 
 func main() {
 	configFile := flag.String("config", "", "<config file>")
@@ -37,6 +37,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error initializing IP stack: %v", err)
 		os.Exit(1)
 	}
+
 	stack.RegisterRecvHandler(ipstack.TestProtocolNum, ipstack.TestProtocolHandler)
 	stack.RegisterRecvHandler(ipstack.RIPProtocolNum, ipstack.RIPProtocolHandler)
 

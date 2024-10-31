@@ -3,7 +3,6 @@ package tcpstack
 import (
 	"fmt"
 	"ip/pkg/ipstack"
-	"ip/pkg/lnxconfig"
 	"net/netip"
 	"os"
 
@@ -29,12 +28,12 @@ const (
 
 	minPortNum uint16 = 20000
 	maxPortNum uint16 = ^uint16(0)
-	maxSeqNum uint32 = ^uint32(0)
+	maxSeqNum  uint32 = ^uint32(0)
 )
 
 type TCPStack struct {
-	ipStack *ipstack.IPStack
-	srcIP netip.Addr
+	ipStack     *ipstack.IPStack
+	srcIP       netip.Addr
 	connections map[uint16]Socket // maps from source port to socket
 }
 
@@ -43,7 +42,7 @@ type Socket interface {
 }
 
 type TCPListener struct {
-	tcpStack *TCPStack
+	tcpStack   *TCPStack
 	listenPort uint16
 
 	state int
@@ -53,23 +52,23 @@ type TCPListener struct {
 
 type TCPConn struct {
 	tcpStack *TCPStack
-	srcPort uint16
+	srcPort  uint16
 	destAddr netip.Addr
 	destPort uint16
 
 	state int
 
 	startSendSeqNum uint32
-	nextSendSeqNum uint32
+	nextSendSeqNum  uint32
 	startRecvSeqNum uint32
-	nextRecvSeqNum uint32
-	
+	nextRecvSeqNum  uint32
+
 	packetChan chan tcpMsg
 }
 
 type tcpMsg struct {
 	srcAddr netip.Addr
-	header header.TCPFields
+	header  header.TCPFields
 	payload []byte
 }
 
@@ -77,15 +76,11 @@ type tcpMsg struct {
 // Public API functions to be accessed by a host/router
 
 // Initializes an TCP stack based on a parsed configuration file
-func InitTCPStack(config *lnxconfig.IPConfig) (*TCPStack, error) {
-	ipStack, err := ipstack.InitIPStack(config)
-	if err != nil {
-		return nil, err
-	}
+func InitTCPStack(ipStack *ipstack.IPStack) (*TCPStack, error) {
 	interfaces := ipStack.GetInterfaces()
 	if len(interfaces) != 1 {
 		return nil, fmt.Errorf(
-			"host has %d interfaces, could not determine source IP", 
+			"host has %d interfaces, could not determine source IP",
 			len(interfaces),
 		)
 	}
@@ -95,8 +90,8 @@ func InitTCPStack(config *lnxconfig.IPConfig) (*TCPStack, error) {
 	}
 
 	tcpStack := &TCPStack{
-		ipStack: ipStack,
-		srcIP: sourceIP,
+		ipStack:     ipStack,
+		srcIP:       sourceIP,
 		connections: make(map[uint16]Socket),
 	}
 	ipStack.RegisterRecvHandler(TCPProtocolNumber, getTCPHandler(tcpStack))
@@ -108,9 +103,9 @@ func InitTCPStack(config *lnxconfig.IPConfig) (*TCPStack, error) {
 
 func (stack *TCPStack) Listen(port uint16) (*TCPListener, error) {
 	listener := &TCPListener{
-		tcpStack: stack,
+		tcpStack:   stack,
 		listenPort: port,
-		state: LISTEN,
+		state:      LISTEN,
 		packetChan: make(chan tcpMsg),
 	}
 	stack.connections[port] = listener
@@ -119,17 +114,17 @@ func (stack *TCPStack) Listen(port uint16) (*TCPListener, error) {
 
 func (listener *TCPListener) Accept() (*TCPConn, error) {
 	conn := &TCPConn{
-		tcpStack: listener.tcpStack,
-		srcPort: listener.tcpStack.genPortNum(),
-		state: CLOSED,
+		tcpStack:        listener.tcpStack,
+		srcPort:         listener.tcpStack.genPortNum(),
+		state:           CLOSED,
 		startSendSeqNum: uint32(rand.Intn(int(maxSeqNum))),
-		packetChan: make(chan tcpMsg),
+		packetChan:      make(chan tcpMsg),
 	}
 	listener.tcpStack.connections[conn.srcPort] = conn
 
 	// Wait for SYN message
 	for {
-		tcpMsg := <- conn.packetChan
+		tcpMsg := <-conn.packetChan
 		if tcpMsg.header.Flags == header.TCPFlagSyn {
 			conn.nextSendSeqNum = conn.startSendSeqNum + 1
 			conn.startRecvSeqNum = tcpMsg.header.SeqNum
@@ -145,15 +140,15 @@ func (listener *TCPListener) Accept() (*TCPConn, error) {
 	// Send SYN+ACK message
 	// TODO: update window size
 	windowSize := uint16(0)
-	err := conn.sendMsg(make([]byte, 0), conn.startSendSeqNum, conn.nextRecvSeqNum, 
-					    header.TCPFlagSyn | header.TCPFlagAck, windowSize)
+	err := conn.sendMsg(make([]byte, 0), conn.startSendSeqNum, conn.nextRecvSeqNum,
+		header.TCPFlagSyn|header.TCPFlagAck, windowSize)
 	if err != nil {
 		return nil, err
 	}
 
 	// Wait for ACK message
 	for {
-		tcpMsg := <- conn.packetChan
+		tcpMsg := <-conn.packetChan
 		if tcpMsg.header.Flags == header.TCPFlagAck {
 			// TODO verify received ACK num
 			break
@@ -173,13 +168,13 @@ func (stack *TCPListener) Close() error {
 
 func (stack *TCPStack) Connect(addr netip.Addr, port uint16) (*TCPConn, error) {
 	conn := &TCPConn{
-		tcpStack: stack,
-		srcPort: stack.genPortNum(),
-		destAddr: addr,
-		destPort: port,
+		tcpStack:        stack,
+		srcPort:         stack.genPortNum(),
+		destAddr:        addr,
+		destPort:        port,
 		startSendSeqNum: uint32(rand.Intn(int(maxSeqNum))),
-		state: CLOSED,
-		packetChan: make(chan tcpMsg),
+		state:           CLOSED,
+		packetChan:      make(chan tcpMsg),
 	}
 	stack.connections[conn.srcPort] = conn
 
@@ -195,9 +190,9 @@ func (stack *TCPStack) Connect(addr netip.Addr, port uint16) (*TCPConn, error) {
 	// Wait for SYN+ACK message, retrying upon timing out
 	for {
 		// TODO: implement time out and resending using select
-		tcpMsg := <- conn.packetChan
+		tcpMsg := <-conn.packetChan
 		// Check flags; drop packet if not SYN+ACK response
-		if tcpMsg.header.Flags == header.TCPFlagSyn | header.TCPFlagAck {
+		if tcpMsg.header.Flags == header.TCPFlagSyn|header.TCPFlagAck {
 			conn.nextSendSeqNum = tcpMsg.header.AckNum
 			conn.startRecvSeqNum = tcpMsg.header.SeqNum
 			conn.nextRecvSeqNum = conn.startRecvSeqNum + 1
@@ -219,6 +214,16 @@ func (stack *TCPConn) Close() error {
 	return nil
 }
 
+func (stack *TCPStack) PrintSockets() {
+	for _, socket := range stack.connections {
+		if conn, ok := socket.(*TCPConn); ok {
+			fmt.Printf("%v %d %v %d %d\n", conn.tcpStack.srcIP, conn.srcPort, conn.destAddr, conn.destPort, conn.state)
+		} else if listener, ok := socket.(*TCPListener); ok {
+			fmt.Printf("0.0.0.0 %d  0.0.0.0\t 0\t%d\n", listener.listenPort, listener.state)
+		}
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Private helper functions for sending/receiving TCP packets
 
@@ -236,28 +241,28 @@ func (stack *TCPStack) genPortNum() uint16 {
 
 // Creates a handler for receiving TCP protocol packets
 func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
-	return func (ipStack *ipstack.IPStack, src netip.Addr, dst netip.Addr, ttl int, ipMsg []byte) {
+	return func(ipStack *ipstack.IPStack, src netip.Addr, dst netip.Addr, ttl int, ipMsg []byte) {
 		tcpHeader := parseTCPHeader(ipMsg)
 		tcpPayload := ipMsg[TcpHeaderLen:]
 		if socket, exists := tcpStack.connections[tcpHeader.DstPort]; exists {
 			if conn, ok := socket.(*TCPConn); ok {
 				if conn.destAddr != src && conn.destPort != tcpHeader.SrcPort {
 					fmt.Fprintf(
-						os.Stderr, 
+						os.Stderr,
 						"Error: received TCP packet for port %d from %s:%d, but socket is connected to %s:%d",
 						tcpHeader.DstPort, src.String(), tcpHeader.SrcPort, conn.destAddr.String(), conn.destPort,
 					)
 				} else {
 					conn.packetChan <- tcpMsg{
 						srcAddr: src,
-						header: tcpHeader,
+						header:  tcpHeader,
 						payload: tcpPayload,
 					} // send received message to connection
 				}
 			} else if listener, ok := socket.(*TCPListener); ok {
 				listener.packetChan <- tcpMsg{
 					srcAddr: src,
-					header: tcpHeader,
+					header:  tcpHeader,
 					payload: tcpPayload,
 				} // send received message to listener
 			}
@@ -267,15 +272,15 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 
 // Sends a TCP packet with the given header items and message to the given destination IP address
 // Determines and sets the header's checksum before sending
-func (conn *TCPConn) sendMsg(msg []byte, seqNum uint32, ackNum uint32, 
-							 flags uint8, windowSize uint16) error {
+func (conn *TCPConn) sendMsg(msg []byte, seqNum uint32, ackNum uint32,
+	flags uint8, windowSize uint16) error {
 	tcpHeader := &header.TCPFields{
-		SrcPort: conn.srcPort,
-		DstPort: conn.destPort,
-		SeqNum: seqNum,
-		AckNum: ackNum,
+		SrcPort:    conn.srcPort,
+		DstPort:    conn.destPort,
+		SeqNum:     seqNum,
+		AckNum:     ackNum,
 		DataOffset: TcpHeaderLen,
-		Flags: flags,
+		Flags:      flags,
 		WindowSize: windowSize,
 	}
 	tcpHeader.Checksum = computeTCPChecksum(tcpHeader, conn.tcpStack.srcIP, conn.destAddr, msg)
