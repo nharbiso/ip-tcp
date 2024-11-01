@@ -38,9 +38,9 @@ type TCPStack struct {
 }
 
 type connIden struct {
-	srcIP netip.Addr
-	srcPort uint16
-	destIP netip.Addr
+	srcIP    netip.Addr
+	srcPort  uint16
+	destIP   netip.Addr
 	destPort uint16
 }
 
@@ -55,6 +55,8 @@ type TCPListener struct {
 	state int
 
 	packetChan chan tcpMsg
+
+	id int
 }
 
 type TCPConn struct {
@@ -71,6 +73,8 @@ type TCPConn struct {
 	nextRecvSeqNum  uint32
 
 	packetChan chan tcpMsg
+
+	id int
 }
 
 type tcpMsg struct {
@@ -78,6 +82,8 @@ type tcpMsg struct {
 	header  header.TCPFields
 	payload []byte
 }
+
+var currSocketID = 0
 
 // -----------------------------------------------------------------------------
 // Public API functions to be accessed by a host/router
@@ -114,7 +120,9 @@ func (stack *TCPStack) Listen(port uint16) (*TCPListener, error) {
 		listenPort: port,
 		state:      LISTEN,
 		packetChan: make(chan tcpMsg),
+		id:         currSocketID,
 	}
+	currSocketID++
 	listenIden := connIden{srcPort: port}
 	stack.connections[listenIden] = listener
 	return listener, nil
@@ -127,8 +135,9 @@ func (listener *TCPListener) Accept() (*TCPConn, error) {
 		state:           CLOSED,
 		startSendSeqNum: uint32(rand.Intn(int(maxSeqNum))),
 		packetChan:      make(chan tcpMsg),
+		id:              currSocketID,
 	}
-
+	currSocketID++
 	// Wait for SYN message
 	for {
 		tcpMsg := <-listener.packetChan
@@ -144,7 +153,7 @@ func (listener *TCPListener) Accept() (*TCPConn, error) {
 	}
 	conn.state = SYN_RECEIVED
 	connIden := connIden{
-		srcIP: 	  listener.tcpStack.srcIP,
+		srcIP:    listener.tcpStack.srcIP,
 		srcPort:  listener.listenPort,
 		destIP:   conn.destAddr,
 		destPort: conn.destPort,
@@ -154,8 +163,8 @@ func (listener *TCPListener) Accept() (*TCPConn, error) {
 	// Send SYN+ACK message
 	// TODO: update window size
 	windowSize := uint16(0)
-	err := conn.sendMsg(make([]byte, 0), conn.startSendSeqNum, conn.nextRecvSeqNum, 
-						header.TCPFlagSyn|header.TCPFlagAck, windowSize)
+	err := conn.sendMsg(make([]byte, 0), conn.startSendSeqNum, conn.nextRecvSeqNum,
+		header.TCPFlagSyn|header.TCPFlagAck, windowSize)
 	if err != nil {
 		return nil, err
 	}
@@ -181,9 +190,9 @@ func (stack *TCPListener) Close() error {
 // Public API functions for a TCPConn
 
 func (stack *TCPStack) Connect(addr netip.Addr, port uint16) (*TCPConn, error) {
-	var connIden = connIden {
-		srcIP: 	stack.srcIP,
-		destIP: addr,
+	var connIden = connIden{
+		srcIP:    stack.srcIP,
+		destIP:   addr,
 		destPort: port,
 	}
 	for {
@@ -201,7 +210,9 @@ func (stack *TCPStack) Connect(addr netip.Addr, port uint16) (*TCPConn, error) {
 		startSendSeqNum: uint32(rand.Intn(int(maxSeqNum))),
 		state:           CLOSED,
 		packetChan:      make(chan tcpMsg),
+		id:              currSocketID,
 	}
+	currSocketID++
 	stack.connections[connIden] = conn
 
 	// Send SYN message
@@ -243,9 +254,9 @@ func (stack *TCPConn) Close() error {
 func (stack *TCPStack) PrintSockets() {
 	for _, socket := range stack.connections {
 		if conn, ok := socket.(*TCPConn); ok {
-			fmt.Printf("%v %d %v %d %d\n", conn.tcpStack.srcIP, conn.srcPort, conn.destAddr, conn.destPort, conn.state)
+			fmt.Printf("%d\t%v %d   %v %d\t%s\n", conn.id, conn.tcpStack.srcIP, conn.srcPort, conn.destAddr, conn.destPort, printStatus(conn.state))
 		} else if listener, ok := socket.(*TCPListener); ok {
-			fmt.Printf("0.0.0.0 %d  0.0.0.0\t 0\t%d\n", listener.listenPort, listener.state)
+			fmt.Printf("%d\t0.0.0.0\t%d\t0.0.0.0\t0\t%s\n", listener.id, listener.listenPort, printStatus(listener.state))
 		}
 	}
 }
@@ -261,9 +272,9 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 
 		listenIden := connIden{srcPort: tcpHeader.DstPort}
 		connIden := connIden{
-			srcIP: dst,
-			srcPort: tcpHeader.DstPort,
-			destIP: src,
+			srcIP:    dst,
+			srcPort:  tcpHeader.DstPort,
+			destIP:   src,
 			destPort: tcpHeader.SrcPort,
 		}
 		if socket, exists := tcpStack.connections[connIden]; exists {
@@ -313,4 +324,21 @@ func (conn *TCPConn) sendMsg(msg []byte, seqNum uint32, ackNum uint32,
 	headerBytes := header.TCP(make([]byte, TcpHeaderLen))
 	headerBytes.Encode(tcpHeader)
 	return conn.tcpStack.ipStack.Send(conn.destAddr, TCPProtocolNumber, append(headerBytes, msg...))
+}
+
+func printStatus(status int) string {
+	switch status {
+	case CLOSED:
+		return "CLOSED"
+	case LISTEN:
+		return "LISTEN"
+	case SYN_SENT:
+		return "SYN_SENT"
+	case SYN_RECEIVED:
+		return "SYN_RECEIVED"
+	case ESTABLISHED:
+		return "ESTABLISHED"
+	default:
+		return "UNKNOWN"
+	}
 }
