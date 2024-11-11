@@ -170,7 +170,6 @@ func main() {
 			if len(cmd) != 1 {
 				fmt.Println("Usage: ls")
 			} else {
-				fmt.Printf("SID\tLAddr\tLPort\tRAddr\tRPort\tStatus\n")
 				tcpStack.PrintSockets()
 			}
 		} else { // TODO: s (send on socket), r (receive on socket), cl (close a socket), sf (send file), rf (receive file)
