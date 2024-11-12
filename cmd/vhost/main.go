@@ -203,7 +203,7 @@ func main() {
 				fmt.Printf("Created new socket with ID %d\n", conn.ID)
 			}
 		} else if cmd[0] == "s" {
-			if len(cmd) != 3 {
+			if len(cmd) < 3 {
 				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
 				id, err := strconv.ParseUint(cmd[1], 10, 32)

@@ -33,7 +33,8 @@ const (
 	maxPortNum uint16 = ^uint16(0)
 	maxSeqNum  uint32 = ^uint32(0)
 
-	bufferSize = 65536
+	bufferSize uint = uint(^uint16(0))
+	maxPayloadSize = 1380 - TcpHeaderLen
 )
 
 type TCPStack struct {
@@ -318,7 +319,11 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 		}
 		if conn, exists := tcpStack.conns[msgConnIden]; exists {
 			conn.sendMutex.Lock()
-			conn.recvrWindow = uint(tcpHeader.WindowSize)
+			newWinSize := uint(tcpHeader.WindowSize)
+			if newWinSize != conn.recvrWindow {
+				conn.ackedCond.Broadcast()
+			}
+			conn.recvrWindow = newWinSize
 			conn.sendMutex.Unlock()
 
 			// Based on state of connection, determine how to handle packet
@@ -360,7 +365,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					conn.sendMutex.Lock()
 					// Compare received ack number with current seq number
 					bytesInFlight := (conn.sendNext - conn.sendUnacked) % bufferSize
-					bytesAcked := bytesInFlight - uint(conn.currSeqNum-tcpHeader.AckNum)
+					bytesAcked := bytesInFlight - uint(conn.currSeqNum - tcpHeader.AckNum)
 					if 0 < bytesAcked && bytesAcked <= bytesInFlight {
 						conn.sendUnacked = (conn.sendUnacked + bytesAcked) % bufferSize
 						conn.writeFull = false
@@ -373,43 +378,36 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 				tcpPayload := ipMsg[TcpHeaderLen:]
 				if len(tcpPayload) > 0 {
 					conn.recvMutex.Lock()
-					// TODO: If buffer has room for received data (LBR != NXT || readEmpty),
-					// place received data past NXT based on packet's seq num and currAckNum
-					//  - If received data is not in-between NXT through to LBR, ignore packet
-					//  - If received data is consecutive with NXT (and therefore any early arrivals),
-					//    increment NXT to account for them (and remove early arrivals from list).
-					//    Set conn.readEmpty to false and then signal conn.canReadCond for Read() to unblock.
-					//    Set currAckNum to currAckNum + (amt NXT incremented by), send back ACK (w/ empty msg)
-					//  - Otherwise, add data to early arrivals list
-					// If it does not have room, just send back ACK (w/ empty msg) -
-					// to say currAckNum hasn't changed for zero-window probing
-					if conn.recvLBR != conn.recvNext || conn.readEmpty {
-						offset := tcpHeader.SeqNum - conn.currAckNum // how much data we need to read
-						if offset < bufferSize {
-							// get starting index, place 1 byte at a time to respect circular buffer
-							startIndex := (conn.recvNext + uint(offset)) % bufferSize
-							for i := 0; i < len(tcpPayload); i++ {
-								conn.recvBuffer[(int(startIndex)+i)%bufferSize] = tcpPayload[i]
-							}
-
-							// if we've read all of the data contiguously
-							if tcpHeader.SeqNum == conn.currAckNum {
-								conn.currAckNum += uint32(len(tcpPayload))
-								conn.recvNext += uint(len(tcpPayload)) % bufferSize
-								conn.readEmpty = false
-								conn.canReadCond.Signal()
-								conn.sendMsg(make([]byte, 0), header.TCPFlagAck)
-							} else { // else we have early arrivals
-								conn.earlyArrivals = append(conn.earlyArrivals, segment{
-									start: uint16(startIndex),
-									end:   uint16((int(startIndex) + len(tcpPayload)) % bufferSize),
-								})
+					offset := tcpHeader.SeqNum - conn.currAckNum // where to start reading data in buffer
+					if offset < uint32(conn.getWindowSize()) { // buffer has room for received data
+						// Read data into the buffer
+						startInd := (conn.recvNext + uint(offset)) % bufferSize
+						currInd := startInd
+						for i := uint(0); i < uint(len(tcpPayload)); i++ {
+							conn.recvBuffer[currInd] = tcpPayload[i]
+							currInd = (currInd + 1) % bufferSize
+							if currInd == conn.recvLBR {
+								break
 							}
 						}
-					} else {
-						// the buffer is full, so just send back an ACK w/ empty msg (and we haven't changed conn's currAckNum)
-						conn.sendMsg(make([]byte, 0), header.TCPFlagAck)
+
+						if offset == 0 { // received data is contiguous with previously received data
+							bytesCanRead := (currInd - startInd) % bufferSize
+
+							// Coalesce bytes able to be read with any early arrivals
+							
+							conn.currAckNum += uint32(bytesCanRead)
+							conn.recvNext = (conn.recvNext + bytesCanRead) % bufferSize
+
+							if conn.readEmpty {
+								conn.readEmpty = false
+								conn.canReadCond.Signal()
+							}
+						} else { // not contiguous, add to early arrivals
+
+						}
 					}
+					conn.sendMsg(make([]byte, 0), header.TCPFlagAck) // send back ACK w/ empty message
 					conn.recvMutex.Unlock()
 				}
 			}
@@ -446,13 +444,18 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 	}
 }
 
+// Gets the current receiving window size for the TCPConn
+func (conn *TCPConn) getWindowSize() uint16 {
+	windowSize := uint16((conn.recvLBR - conn.recvNext) % bufferSize)
+	if (conn.recvLBR == conn.recvNext) && conn.readEmpty {
+		windowSize = uint16(bufferSize)
+	}
+	return windowSize
+}
+
 // Sends a TCP packet with the given message and flags to the given destination IP address
 // Determines and sets the header's checksum before sending
 func (conn *TCPConn) sendMsg(msg []byte, flags uint8) error {
-	windowSize := uint16((conn.recvLBR - (conn.recvNext - 1)) % bufferSize)
-	if (conn.recvLBR == conn.recvNext) && !conn.readEmpty {
-		windowSize = 0
-	}
 	tcpHeader := &header.TCPFields{
 		SrcPort:    conn.srcPort,
 		DstPort:    conn.destPort,
@@ -460,7 +463,7 @@ func (conn *TCPConn) sendMsg(msg []byte, flags uint8) error {
 		AckNum:     conn.currAckNum,
 		DataOffset: TcpHeaderLen,
 		Flags:      flags,
-		WindowSize: windowSize,
+		WindowSize: conn.getWindowSize(),
 	}
 	tcpHeader.Checksum = computeTCPChecksum(tcpHeader, conn.tcpStack.srcIP, conn.destAddr, msg)
 	headerBytes := header.TCP(make([]byte, TcpHeaderLen))
@@ -475,7 +478,7 @@ func (conn *TCPConn) sendData() {
 	defer conn.sendMutex.Unlock()
 	for {
 		// Block until there is data to send
-		for !conn.sendEmpty {
+		for conn.sendEmpty {
 			conn.toSendCond.Wait()
 		}
 		// Block until we can send data (bytes in flight < receiver's window size)
@@ -483,20 +486,25 @@ func (conn *TCPConn) sendData() {
 			conn.ackedCond.Wait()
 		}
 
-		maxToSend := conn.recvrWindow - (conn.sendNext-conn.sendUnacked)%bufferSize
-		toSend := (conn.sendLBW - conn.sendNext) % bufferSize
-		if toSend > maxToSend {
-			toSend = maxToSend // limit amount of bytes in flight based on receiver's window
+		maxToSend := conn.recvrWindow - (conn.sendNext - conn.sendUnacked) % bufferSize
+		totalToSend := (conn.sendLBW - conn.sendNext) % bufferSize
+		if totalToSend > maxToSend {
+			totalToSend = maxToSend // limit amount of bytes in flight based on receiver's window
 		} else {
 			conn.sendEmpty = true // if not limited, send all possible data; now empty
 		}
-
-		bytesToSend := make([]byte, toSend)
-		for i := uint(0); i < toSend; i++ {
-			bytesToSend[i] = conn.recvBuffer[conn.sendNext]
-			conn.sendNext = (conn.sendNext + 1) % bufferSize
+		
+		// Send data in chunks up to max payload size
+		for startInd := uint(0); startInd < totalToSend; startInd += maxPayloadSize {
+			toSend := min(maxPayloadSize, totalToSend - startInd)
+			bytesToSend := make([]byte, toSend)
+			for i := uint(0); i < totalToSend; i++ {
+				bytesToSend[i] = conn.sendBuffer[conn.sendNext]
+				conn.sendNext = (conn.sendNext + 1) % bufferSize
+			}
+			conn.sendMsg(bytesToSend, header.TCPFlagAck)
+			conn.currAckNum += uint32(toSend)
 		}
-		conn.sendMsg(bytesToSend, header.TCPFlagAck)
 	}
 }
 
