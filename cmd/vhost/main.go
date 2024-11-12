@@ -13,17 +13,38 @@ import (
 	"strings"
 )
 
-const usageStr = "exit\t\t\tTerminate this program\n" +
-	"li\t\t\tList interfaces\n" +
-	"lr\t\t\tList routes\n" +
-	"up <ifname>\t\tEnable an interface\n" +
-	"down <ifname>\t\tDisable an interface\n" +
-	"send <dst IP> <message>\tSend test packet\n" +
-	"a <port>\t\tCreate a TCP listener\n" +
-	"c <vip> <port>\t\tCreate a TCP connection\n" +
-	"ls\t\t\tList sockets\n"
+type replCmd struct {
+	usage string
+	desc string
+}
+var cmds = []replCmd{
+	{"help", "Display all commands"},
+	{"exit", "Terminate this program"},
+	{"li", "List interfaces"},
+	{"lr", "List routes"},
+	{"up <ifname>", "Enable an interface"},
+	{"down <ifname>", "Disable an interface"},
+	{"send <dst IP> <message>", "Send a test packet"},
+	{"ls", "List sockets"},
+	{"a <port>", "Listen on a port and accept new connections"},
+	{"c <ip> <port>", "Connect to a TCP socket"},
+	{"s <socket ID> <data>", "Send on a socket"},
+	{"r <socket ID> <num bytes>", "Receive on a socket"},
+	{"sf <filename> <ip> <port>", "Send a file"},
+	{"rf <filename> <port>", "Receive a file"},
+	{"cl <socket ID>", "Close a socket"},
+}
+
+var conns map[uint]*tcpstack.TCPConn
 
 func main() {
+	cmdToUsage := make(map[string]string)
+	for _, cmdEntry := range cmds {
+		cmd := strings.Split(cmdEntry.usage, " ")[0]
+		cmdToUsage[cmd] = cmdEntry.usage
+	}
+	usageStr := getUsageStr()
+
 	configFile := flag.String("config", "", "<config file>")
 	flag.Parse()
 	if *configFile == "" {
@@ -62,37 +83,37 @@ func main() {
 		cmd := strings.Split(input, " ")
 		if cmd[0] == "help" {
 			if len(cmd) != 1 {
-				fmt.Println("Usage: help")
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
 				fmt.Print(usageStr)
 			}
 		} else if cmd[0] == "exit" {
 			if len(cmd) != 1 {
-				fmt.Println("Usage: exit")
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
 				break
 			}
 		} else if cmd[0] == "li" {
 			if len(cmd) != 1 {
-				fmt.Println("Usage: li")
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
 				stack.PrintInterfaces()
 			}
 		} else if cmd[0] == "ln" {
 			if len(cmd) != 1 {
-				fmt.Println("Usage: ln")
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
 				stack.PrintNeighbors()
 			}
 		} else if cmd[0] == "lr" {
 			if len(cmd) != 1 {
-				fmt.Println("Usage: lr")
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
 				stack.PrintRoutes()
 			}
 		} else if cmd[0] == "down" {
 			if len(cmd) != 2 {
-				fmt.Println("Usage: down <ifname>")
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
 				err := stack.DisableInterface(cmd[1])
 				if err != nil {
@@ -101,7 +122,7 @@ func main() {
 			}
 		} else if cmd[0] == "up" {
 			if len(cmd) != 2 {
-				fmt.Println("Usage: up <ifname>")
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
 				err := stack.EnableInterface(cmd[1])
 				if err != nil {
@@ -110,7 +131,7 @@ func main() {
 			}
 		} else if cmd[0] == "send" {
 			if len(cmd) < 2 {
-				fmt.Println("Usage: send <dst IP> <message>")
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
 				dstAddr, err := netip.ParseAddr(cmd[1])
 				if err != nil {
@@ -122,9 +143,15 @@ func main() {
 					fmt.Fprintf(os.Stderr, "Error sending message: %v\n", err)
 				}
 			}
+		} else if cmd[0] == "ls" {
+			if len(cmd) != 1 {
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
+			} else {
+				tcpStack.PrintSockets()
+			}
 		} else if cmd[0] == "a" {
 			if len(cmd) != 2 {
-				fmt.Println("Usage: a <port>")
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
 				port, err := strconv.ParseUint(cmd[1], 10, 16)
 				if err != nil {
@@ -135,24 +162,28 @@ func main() {
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error creating TCP listener: %v\n", err)
 				} else {
+					fmt.Printf("Created listen socket with ID %d\n", listener.ID)
 					go func() {
 						for {
-							_, err := listener.Accept()
+							conn, err := listener.Accept()
 							if err != nil {
 								fmt.Fprintf(os.Stderr, "Error accepting connection: %v\n", err)
 								break
 							}
+							conns[conn.ID] = conn
+							fmt.Printf("New connection on socket %d => created new socket %d\n", 
+			   							listener.ID, conn.ID)
 						}
 					}()
 				}
 			}
 		} else if cmd[0] == "c" {
 			if len(cmd) != 3 {
-				fmt.Println("Usage: c <vip> <port>")
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
-				vip, err := netip.ParseAddr(cmd[1])
+				ip, err := netip.ParseAddr(cmd[1])
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error parsing VIP: %v\n", err)
+					fmt.Fprintf(os.Stderr, "Error parsing IP: %v\n", err)
 					continue
 				}
 				port, err := strconv.ParseUint(cmd[2], 10, 16)
@@ -160,21 +191,33 @@ func main() {
 					fmt.Fprintf(os.Stderr, "Error parsing port number: %v\n", err)
 					continue
 				}
-				_, err = tcpStack.Connect(vip, uint16(port))
+				conn, err := tcpStack.Connect(ip, uint16(port))
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error creating TCP connection: %v\n", err)
 					break
 				}
+				conns[conn.ID] = conn
+				fmt.Printf("Created new socket with ID %d\n", conn.ID)
 			}
-		} else if cmd[0] == "ls" {
-			if len(cmd) != 1 {
-				fmt.Println("Usage: ls")
-			} else {
-				tcpStack.PrintSockets()
-			}
-		} else { // TODO: s (send on socket), r (receive on socket), cl (close a socket), sf (send file), rf (receive file)
+		} else {
 			fmt.Printf("Invalid command: %s\n", input)
 			fmt.Printf("Available commands:\n%s", usageStr)
 		}
 	}
+}
+
+func getUsageStr() string {
+	maxLen := 0
+	for _, cmdEntry := range cmds {
+		cmd := strings.Split(cmdEntry.usage, " ")[0]
+		if len(cmd) > maxLen {
+			maxLen = len(cmd)
+		}
+	}
+	var builder strings.Builder
+	for _, cmdEntry := range cmds {
+		cmd := strings.Split(cmdEntry.usage, " ")[0]
+		builder.WriteString(fmt.Sprintf("%-*s   %s\n", maxLen, cmd, cmdEntry.desc))
+	}
+	return builder.String()
 }
