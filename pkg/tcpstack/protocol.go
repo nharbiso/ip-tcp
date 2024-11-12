@@ -273,17 +273,14 @@ func (conn *TCPConn) Write(data []byte) (int, error) {
 
 	conn.sendMutex.Lock()
 	defer conn.sendMutex.Unlock()
-	for conn.writeFull {
-		conn.ackedCond.Wait() // block until data can be written
-	}
 	for i := 0; i < len(data); i++ {
+		for conn.writeFull {
+			conn.ackedCond.Wait() // block until data can be written
+		}
 		conn.sendBuffer[conn.sendLBW] = data[i]
 		conn.sendLBW = (conn.sendLBW + 1) % bufferSize
 		if conn.sendLBW == conn.sendUnacked { // filled space in buffer reserved for sending
 			conn.writeFull = true
-			for conn.writeFull {
-				conn.ackedCond.Wait() // block until more data can be written
-			}
 		}
 	}
 	if conn.sendEmpty { 
@@ -314,6 +311,10 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 			destPort: tcpHeader.SrcPort,
 		}
 		if conn, exists := tcpStack.conns[msgConnIden]; exists {
+			conn.sendMutex.Lock()
+			conn.recvrWindow = uint(tcpHeader.WindowSize)
+			conn.sendMutex.Unlock()
+
 			// Based on state of connection, determine how to handle packet
 			switch(conn.state) {
 			case CLOSED:
@@ -353,6 +354,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					bytesAcked := bytesInFlight - uint(conn.currSeqNum - tcpHeader.AckNum)
 					if 0 < bytesAcked && bytesAcked <= bytesInFlight {
 						conn.sendUnacked = (conn.sendUnacked + bytesAcked) % bufferSize
+						conn.writeFull = false
 						conn.ackedCond.Broadcast()
 					}
 					conn.sendMutex.Unlock()
@@ -438,7 +440,7 @@ func (conn *TCPConn) sendData() {
 			conn.toSendCond.Wait()
 		}
 		// Block until we can send data (bytes in flight < receiver's window size)
-		for (conn.sendNext - conn.sendUnacked) % bufferSize == conn.recvrWindow {
+		for (conn.sendNext - conn.sendUnacked) % bufferSize >= conn.recvrWindow {
 			conn.ackedCond.Wait()
 		}
 
