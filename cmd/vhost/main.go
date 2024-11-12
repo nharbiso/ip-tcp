@@ -15,8 +15,9 @@ import (
 
 type replCmd struct {
 	usage string
-	desc string
+	desc  string
 }
+
 var cmds = []replCmd{
 	{"help", "Display all commands"},
 	{"exit", "Terminate this program"},
@@ -70,6 +71,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error initializing TCP stack: %v", err)
 		os.Exit(1)
 	}
+
+	conns = make(map[uint]*tcpstack.TCPConn)
 
 	scanner := bufio.NewReader(os.Stdin)
 	for {
@@ -171,8 +174,8 @@ func main() {
 								break
 							}
 							conns[conn.ID] = conn
-							fmt.Printf("New connection on socket %d => created new socket %d\n", 
-			   							listener.ID, conn.ID)
+							fmt.Printf("New connection on socket %d => created new socket %d\n",
+								listener.ID, conn.ID)
 						}
 					}()
 				}
@@ -198,6 +201,52 @@ func main() {
 				}
 				conns[conn.ID] = conn
 				fmt.Printf("Created new socket with ID %d\n", conn.ID)
+			}
+		} else if cmd[0] == "s" {
+			if len(cmd) != 3 {
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
+			} else {
+				id, err := strconv.ParseUint(cmd[1], 10, 32)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing socket ID: %v\n", err)
+					continue
+				}
+				conn, ok := conns[uint(id)]
+				if !ok {
+					fmt.Fprintf(os.Stderr, "Invalid socket ID\n")
+					continue
+				}
+				num, err := conn.Write([]byte(strings.Join(cmd[2:], " ")))
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error sending data: %v\n", err)
+				}
+				fmt.Printf("Sent %d bytes\n", num)
+			}
+		} else if cmd[0] == "r" {
+			if len(cmd) != 3 {
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
+			} else {
+				id, err := strconv.ParseUint(cmd[1], 10, 32)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing socket ID: %v\n", err)
+					continue
+				}
+				conn, ok := conns[uint(id)]
+				if !ok {
+					fmt.Fprintf(os.Stderr, "Invalid socket ID\n")
+					continue
+				}
+				num, err := strconv.ParseUint(cmd[2], 10, 32)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing number of bytes: %v\n", err)
+					continue
+				}
+				buf := make([]byte, num)
+				bytesRead, err := conn.Read(buf)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error reading data: %v\n", err)
+				}
+				fmt.Printf("Received %d bytes: %s\n", bytesRead, string(buf[:bytesRead]))
 			}
 		} else {
 			fmt.Printf("Invalid command: %s\n", input)
