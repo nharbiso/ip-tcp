@@ -97,10 +97,8 @@ type TCPConn struct {
 	canReadCond *sync.Cond 	// for notifying when there is data to read from the buffer
 	earlyArrivals []segment // early arrivals, segments past LBR
 
-	startSendSeqNum uint32	// the sequence number of the first byte sent (TODO remove?)
-	nextSendSeqNum  uint32	// the sequence number of the next byte to be sent
-	startRecvSeqNum uint32	// the sequence number of the first byte received (TODO remove?)
-	nextRecvSeqNum  uint32	// the sequence number of the next byte to be received
+	currSeqNum  uint32	// the sequence number of the next byte to be sent (NXT in send buffer)
+	currAckNum  uint32	// the sequence number of the next byte to be received (NXT in receive buffer)
 }
 
 type segment struct {
@@ -308,7 +306,6 @@ func (stack *TCPConn) Close() error {
 func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 	return func(ipStack *ipstack.IPStack, src netip.Addr, dst netip.Addr, ttl int, ipMsg []byte) {
 		tcpHeader := parseTCPHeader(ipMsg)
-		// tcpPayload := ipMsg[TcpHeaderLen:]
 
 		msgConnIden := connIden{
 			srcIP:    dst,
@@ -324,7 +321,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 			case SYN_RECEIVED:
 				// establish connection upon receiving ACK, otherwise drop packet
 				if tcpHeader.Flags == header.TCPFlagAck {
-					conn.nextSendSeqNum = tcpHeader.AckNum
+					conn.currSeqNum = tcpHeader.AckNum
 					conn.state = ESTABLISHED
 					go conn.sendData()
 					if listener, exists := tcpStack.listeners[tcpHeader.DstPort]; exists {
@@ -334,9 +331,8 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 			case SYN_SENT:
 				// establish connection upon receiving SYN+ACK, otherwise drop packet
 				if tcpHeader.Flags == header.TCPFlagSyn | header.TCPFlagAck {
-					conn.nextSendSeqNum = tcpHeader.AckNum
-					conn.startRecvSeqNum = tcpHeader.SeqNum
-					conn.nextRecvSeqNum = tcpHeader.SeqNum + 1
+					conn.currSeqNum = tcpHeader.AckNum
+					conn.currAckNum = tcpHeader.SeqNum + 1
 					conn.state = ESTABLISHED
 					go conn.sendData()
 
@@ -349,9 +345,34 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					}
 				}
 			case ESTABLISHED:
-				// handle received data or ACKs for sent data
+				// Handle ACK for sent data
 				if tcpHeader.Flags == header.TCPFlagAck {
-					
+					conn.sendMutex.Lock()
+					// Compare received ack number with current seq number
+					bytesInFlight := (conn.sendNext - conn.sendUnacked) % bufferSize
+					bytesAcked := bytesInFlight - uint(conn.currSeqNum - tcpHeader.AckNum)
+					if 0 < bytesAcked && bytesAcked <= bytesInFlight {
+						conn.sendUnacked = (conn.sendUnacked + bytesAcked) % bufferSize
+						conn.ackedCond.Broadcast()
+					}
+					conn.sendMutex.Unlock()
+				}
+				
+				// Handle received data
+				tcpPayload := ipMsg[TcpHeaderLen:]
+				if len(tcpPayload) > 0 {
+					conn.recvMutex.Lock()
+					// TODO: If buffer has room for received data (LBR != NXT || readEmpty),
+					// place received data past NXT based on packet's seq num and currAckNum
+					//  - If received data is not in-between NXT through to LBR, ignore packet
+					//  - If received data is consecutive with NXT (and therefore any early arrivals), 
+					//    increment NXT to account for them (and remove early arrivals from list).
+					//    Set conn.readEmpty to false and then signal conn.canReadCond for Read() to unblock.
+					//    Set currAckNum to currAckNum + (amt NXT incremented by), send back ACK (w/ empty msg)
+					//  - Otherwise, add data to early arrivals list
+					// If it does not have room, just send back ACK (w/ empty msg) -
+					// to say currAckNum hasn't changed for zero-window probing
+					conn.recvMutex.Unlock()
 				}
 			}
 		} else if listener, exists := tcpStack.listeners[tcpHeader.DstPort]; exists {
@@ -362,7 +383,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					listener.listenPort, src, tcpHeader.SrcPort, 
 					startSeqNum, tcpHeader.SeqNum,
 				)
-				newConn.nextRecvSeqNum++
+				newConn.currAckNum++
 				newConn.state = SYN_RECEIVED
 				listener.tcpStack.conns[connIden{
 					srcIP:    tcpStack.srcIP,
@@ -394,8 +415,8 @@ func (conn *TCPConn) sendMsg(msg []byte, flags uint8) error {
 	tcpHeader := &header.TCPFields{
 		SrcPort:    conn.srcPort,
 		DstPort:    conn.destPort,
-		SeqNum:     conn.nextSendSeqNum,
-		AckNum:     conn.nextRecvSeqNum,
+		SeqNum:     conn.currSeqNum,
+		AckNum:     conn.currAckNum,
 		DataOffset: TcpHeaderLen,
 		Flags:      flags,
 		WindowSize: windowSize,
@@ -467,10 +488,8 @@ func (stack *TCPStack) createTCPConn(srcPort uint16, destAddr netip.Addr, destPo
 		readEmpty:    	 true,
 		canReadCond:   	 sync.NewCond(&recvMutex),
 		earlyArrivals:   make([]segment, 0),
-		startSendSeqNum: startSendSeqNum,
-		nextSendSeqNum:  startSendSeqNum,
-		startRecvSeqNum: startRecvSeqNum,
-		nextRecvSeqNum:  startRecvSeqNum,
+		currSeqNum:  	 startSendSeqNum,
+		currAckNum:  	 startRecvSeqNum,
 	}
 	stack.nextSocketID++
 	return conn
