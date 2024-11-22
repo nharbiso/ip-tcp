@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"time"
 
 	"math/rand"
 
@@ -33,8 +34,17 @@ const (
 	maxPortNum uint16 = ^uint16(0)
 	maxSeqNum  uint32 = ^uint32(0)
 
-	bufferSize uint = uint(^uint16(0))
-	maxPayloadSize = 1380 - TcpHeaderLen
+	bufferSize     uint = uint(^uint16(0))
+	maxPayloadSize      = 1380 - TcpHeaderLen
+)
+
+// Retransmission constants
+const (
+	alpha       = 0.9
+	beta        = 2.0
+	RTOMin      = 100  // milliseconds
+	RTOMax      = 5000 // milliseconds
+	maxAttempts = 3
 )
 
 type TCPStack struct {
@@ -102,6 +112,17 @@ type TCPConn struct {
 
 	currSeqNum uint32 // the sequence number of the next byte to be sent (NXT in send buffer)
 	currAckNum uint32 // the sequence number of the next byte to be received (NXT in receive buffer)
+
+	// Retransmission metadata
+	retransmissionQueue []retransmission // queue of msgs to be retransmitted
+	rto                 float64          // retransmission timeout
+	srtt                float64          // smoothed round trip time
+}
+
+type retransmission struct {
+	segment  []byte
+	attempts uint
+	timeSent time.Time
 }
 
 type segment struct {
@@ -365,7 +386,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					conn.sendMutex.Lock()
 					// Compare received ack number with current seq number
 					bytesInFlight := (conn.sendNext - conn.sendUnacked) % bufferSize
-					bytesAcked := bytesInFlight - uint(conn.currSeqNum - tcpHeader.AckNum)
+					bytesAcked := bytesInFlight - uint(conn.currSeqNum-tcpHeader.AckNum)
 					if 0 < bytesAcked && bytesAcked <= bytesInFlight {
 						conn.sendUnacked = (conn.sendUnacked + bytesAcked) % bufferSize
 						conn.writeFull = false
@@ -379,7 +400,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 				if len(tcpPayload) > 0 {
 					conn.recvMutex.Lock()
 					offset := tcpHeader.SeqNum - conn.currAckNum // where to start reading data in buffer
-					if offset < uint32(conn.getWindowSize()) { // buffer has room for received data
+					if offset < uint32(conn.getWindowSize()) {   // buffer has room for received data
 						// Read data into the buffer
 						startInd := (conn.recvNext + uint(offset)) % bufferSize
 						currInd := startInd
@@ -395,7 +416,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 							bytesCanRead := (currInd - startInd) % bufferSize
 
 							// Coalesce bytes able to be read with any early arrivals
-							
+
 							conn.currAckNum += uint32(bytesCanRead)
 							conn.recvNext = (conn.recvNext + bytesCanRead) % bufferSize
 
@@ -486,17 +507,17 @@ func (conn *TCPConn) sendData() {
 			conn.ackedCond.Wait()
 		}
 
-		maxToSend := conn.recvrWindow - (conn.sendNext - conn.sendUnacked) % bufferSize
+		maxToSend := conn.recvrWindow - (conn.sendNext-conn.sendUnacked)%bufferSize
 		totalToSend := (conn.sendLBW - conn.sendNext) % bufferSize
 		if totalToSend > maxToSend {
 			totalToSend = maxToSend // limit amount of bytes in flight based on receiver's window
 		} else {
 			conn.sendEmpty = true // if not limited, send all possible data; now empty
 		}
-		
+
 		// Send data in chunks up to max payload size
 		for startInd := uint(0); startInd < totalToSend; startInd += maxPayloadSize {
-			toSend := min(maxPayloadSize, totalToSend - startInd)
+			toSend := min(maxPayloadSize, totalToSend-startInd)
 			bytesToSend := make([]byte, toSend)
 			for i := uint(0); i < totalToSend; i++ {
 				bytesToSend[i] = conn.sendBuffer[conn.sendNext]
@@ -508,37 +529,70 @@ func (conn *TCPConn) sendData() {
 	}
 }
 
+// Retransmission handling
+func (conn *TCPConn) handleRetransmission() {
+	// Ticker for retransmission
+	ticker := time.NewTicker(RTOMin * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if len(conn.retransmissionQueue) > 0 {
+				// get first element from queue
+				toRetransmit := conn.retransmissionQueue[0]
+				// pop it off w slice
+				conn.retransmissionQueue = conn.retransmissionQueue[1:]
+				if toRetransmit.attempts > maxAttempts {
+					// close connection
+					conn.Close()
+					return
+				}
+				// update rto
+				conn.srtt = (1-alpha)*conn.srtt + alpha*float64(time.Since(toRetransmit.timeSent).Milliseconds())
+				conn.rto = max(RTOMin, min(RTOMax, beta*conn.srtt))
+
+				// resend segment
+				conn.sendMsg(toRetransmit.segment, header.TCPFlagAck)
+				toRetransmit.attempts++
+				toRetransmit.timeSent = time.Now()
+			}
+		}
+	}
+}
+
 // Creates a TCPConn from the given arguments
 func (stack *TCPStack) createTCPConn(srcPort uint16, destAddr netip.Addr, destPort uint16,
 	startSendSeqNum uint32, startRecvSeqNum uint32) *TCPConn {
 	sendMutex := sync.Mutex{}
 	recvMutex := sync.Mutex{}
 	conn := &TCPConn{
-		tcpStack:        stack,
-		ID:              stack.nextSocketID,
-		state:           CLOSED,
-		srcPort:         srcPort,
-		destAddr:        destAddr,
-		destPort:        destPort,
-		establishedChan: make(chan error),
-		sendMutex:       &sendMutex,
-		sendBuffer:      make([]byte, bufferSize),
-		sendUnacked:     0,
-		sendNext:        0,
-		sendLBW:         0,
-		writeFull:       false,
-		sendEmpty:       true,
-		toSendCond:      sync.NewCond(&sendMutex),
-		ackedCond:       sync.NewCond(&sendMutex),
-		recvMutex:       &recvMutex,
-		recvBuffer:      make([]byte, bufferSize),
-		recvLBR:         0,
-		recvNext:        0,
-		readEmpty:       true,
-		canReadCond:     sync.NewCond(&recvMutex),
-		earlyArrivals:   make([]segment, 0),
-		currSeqNum:      startSendSeqNum,
-		currAckNum:      startRecvSeqNum,
+		tcpStack:            stack,
+		ID:                  stack.nextSocketID,
+		state:               CLOSED,
+		srcPort:             srcPort,
+		destAddr:            destAddr,
+		destPort:            destPort,
+		establishedChan:     make(chan error),
+		sendMutex:           &sendMutex,
+		sendBuffer:          make([]byte, bufferSize),
+		sendUnacked:         0,
+		sendNext:            0,
+		sendLBW:             0,
+		writeFull:           false,
+		sendEmpty:           true,
+		toSendCond:          sync.NewCond(&sendMutex),
+		ackedCond:           sync.NewCond(&sendMutex),
+		recvMutex:           &recvMutex,
+		recvBuffer:          make([]byte, bufferSize),
+		recvLBR:             0,
+		recvNext:            0,
+		readEmpty:           true,
+		canReadCond:         sync.NewCond(&recvMutex),
+		earlyArrivals:       make([]segment, 0),
+		currSeqNum:          startSendSeqNum,
+		currAckNum:          startRecvSeqNum,
+		retransmissionQueue: make([]retransmission, 0),
+		rto:                 RTOMin,
 	}
 	stack.nextSocketID++
 	return conn
