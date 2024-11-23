@@ -123,6 +123,8 @@ type retransmission struct {
 	segment  []byte
 	attempts uint
 	timeSent time.Time
+	seqNum   uint32 // sequence number of this segment to be retransmitted
+	flags    uint8  // flags of this segment to be retransmitted
 }
 
 type segment struct {
@@ -253,20 +255,22 @@ func (stack *TCPStack) Connect(addr netip.Addr, port uint16) (*TCPConn, error) {
 	newConn := stack.createTCPConn(newConnIden.srcPort, addr, port, startSendSeqNum, 0)
 	stack.conns[newConnIden] = newConn
 
-	// Send SYN message
-	// TODO: retry?
-	err := newConn.sendMsg(make([]byte, 0), header.TCPFlagSyn)
+	// Send SYN message - don't retransmit since its a connection establishment
+	err := newConn.sendMsg(make([]byte, 0), header.TCPFlagSyn, startSendSeqNum, false)
 	if err != nil {
 		return nil, err
 	}
 	newConn.state = SYN_SENT
 
 	// Wait until connection has been established (received SYN+ACK, sent back ACK)
-	// TODO: retrying upon timing out
 	err = <-newConn.establishedChan
 	if err != nil {
 		return nil, err
 	}
+
+	// Start retransmission handling
+	go newConn.handleRetransmission()
+
 	return newConn, nil
 }
 
@@ -373,7 +377,8 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					go conn.sendData()
 
 					// send ACK message back
-					err := conn.sendMsg(make([]byte, 0), header.TCPFlagAck)
+					// TODO: what to do for retransmission here
+					err := conn.sendMsg(make([]byte, 0), header.TCPFlagAck, conn.currSeqNum, false)
 					if err != nil {
 						conn.establishedChan <- err
 					} else {
@@ -391,6 +396,16 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 						conn.sendUnacked = (conn.sendUnacked + bytesAcked) % bufferSize
 						conn.writeFull = false
 						conn.ackedCond.Broadcast()
+					}
+					// Check if there are any segments that can be removed from retransmission queue because they were ACKed
+					for i, retransmit := range conn.retransmissionQueue {
+						if retransmit.seqNum+uint32(len(retransmit.segment)) <= tcpHeader.AckNum {
+							conn.retransmissionQueue = append(conn.retransmissionQueue[:i], conn.retransmissionQueue[i+1:]...)
+							// reset RTO and SRTT
+							conn.srtt = (1-alpha)*conn.srtt + alpha*float64(time.Since(retransmit.timeSent).Milliseconds())
+							conn.rto = max(RTOMin, min(RTOMax, beta*conn.srtt))
+							break
+						}
 					}
 					conn.sendMutex.Unlock()
 				}
@@ -428,7 +443,8 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 
 						}
 					}
-					conn.sendMsg(make([]byte, 0), header.TCPFlagAck) // send back ACK w/ empty message
+					// TODO: what to do with this for retransmissions
+					conn.sendMsg(make([]byte, 0), header.TCPFlagAck, conn.currSeqNum, false) // send back ACK w/ empty message
 					conn.recvMutex.Unlock()
 				}
 			}
@@ -449,8 +465,8 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					destPort: newConn.destPort,
 				}] = newConn
 
-				// Send back SYN+ACK message
-				err := newConn.sendMsg(make([]byte, 0), header.TCPFlagSyn|header.TCPFlagAck)
+				// Send back SYN+ACK message - don't retransmit since its a connection establishment
+				err := newConn.sendMsg(make([]byte, 0), header.TCPFlagSyn|header.TCPFlagAck, newConn.currSeqNum, false)
 				if err != nil {
 					// TODO: retry?
 					listener.establishedChan <- struct {
@@ -476,11 +492,11 @@ func (conn *TCPConn) getWindowSize() uint16 {
 
 // Sends a TCP packet with the given message and flags to the given destination IP address
 // Determines and sets the header's checksum before sending
-func (conn *TCPConn) sendMsg(msg []byte, flags uint8) error {
+func (conn *TCPConn) sendMsg(msg []byte, flags uint8, seqNum uint32, addToRetransmit bool) error {
 	tcpHeader := &header.TCPFields{
 		SrcPort:    conn.srcPort,
 		DstPort:    conn.destPort,
-		SeqNum:     conn.currSeqNum,
+		SeqNum:     seqNum,
 		AckNum:     conn.currAckNum,
 		DataOffset: TcpHeaderLen,
 		Flags:      flags,
@@ -489,6 +505,16 @@ func (conn *TCPConn) sendMsg(msg []byte, flags uint8) error {
 	tcpHeader.Checksum = computeTCPChecksum(tcpHeader, conn.tcpStack.srcIP, conn.destAddr, msg)
 	headerBytes := header.TCP(make([]byte, TcpHeaderLen))
 	headerBytes.Encode(tcpHeader)
+	// if not a retransmission, append to retransmission queue
+	if addToRetransmit {
+		conn.retransmissionQueue = append(conn.retransmissionQueue, retransmission{
+			segment:  append(headerBytes, msg...),
+			attempts: 0,
+			timeSent: time.Now(),
+			seqNum:   seqNum,
+			flags:    flags,
+		})
+	}
 	return conn.tcpStack.ipStack.Send(conn.destAddr, TCPProtocolNumber, append(headerBytes, msg...))
 }
 
@@ -523,7 +549,7 @@ func (conn *TCPConn) sendData() {
 				bytesToSend[i] = conn.sendBuffer[conn.sendNext]
 				conn.sendNext = (conn.sendNext + 1) % bufferSize
 			}
-			conn.sendMsg(bytesToSend, header.TCPFlagAck)
+			conn.sendMsg(bytesToSend, header.TCPFlagAck, conn.currSeqNum, true)
 			conn.currAckNum += uint32(toSend)
 		}
 	}
@@ -532,27 +558,23 @@ func (conn *TCPConn) sendData() {
 // Retransmission handling
 func (conn *TCPConn) handleRetransmission() {
 	// Ticker for retransmission
-	ticker := time.NewTicker(RTOMin * time.Millisecond)
+	ticker := time.NewTicker(time.Duration(conn.rto * float64(time.Millisecond)))
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			if len(conn.retransmissionQueue) > 0 {
-				// get first element from queue
+				// get first element from queue to retransmit
 				toRetransmit := conn.retransmissionQueue[0]
-				// pop it off w slice
-				conn.retransmissionQueue = conn.retransmissionQueue[1:]
+				fmt.Println("Retransmitting segment with seq num:", toRetransmit.seqNum)
 				if toRetransmit.attempts > maxAttempts {
 					// close connection
 					conn.Close()
 					return
 				}
-				// update rto
-				conn.srtt = (1-alpha)*conn.srtt + alpha*float64(time.Since(toRetransmit.timeSent).Milliseconds())
-				conn.rto = max(RTOMin, min(RTOMax, beta*conn.srtt))
-
 				// resend segment
-				conn.sendMsg(toRetransmit.segment, header.TCPFlagAck)
+				conn.sendMsg(toRetransmit.segment, header.TCPFlagAck, toRetransmit.seqNum, false)
+				// update fields since retransmission happened
 				toRetransmit.attempts++
 				toRetransmit.timeSent = time.Now()
 			}
