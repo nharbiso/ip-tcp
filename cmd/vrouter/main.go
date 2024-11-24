@@ -62,7 +62,10 @@ func main() {
 		if err != nil {
 			break
 		}
-		input = input[:len(input)-1] // remove trailing newline
+		input = strings.TrimSpace(input)
+		if input == "" {
+			continue
+		}
 
 		// Handle inputted command
 		cmd := strings.Split(input, " ")
