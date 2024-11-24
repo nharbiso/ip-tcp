@@ -42,9 +42,16 @@ const (
 	maxPortNum uint16 = ^uint16(0)
 	maxSeqNum  uint32 = ^uint32(0)
 
-	bufferSize uint = uint(^uint16(0))
-	maxPayloadSize = 1380 - TcpHeaderLen
-	MSL = 60 // seconds
+	bufferSize     uint = uint(^uint16(0))
+	maxPayloadSize      = 1380 - TcpHeaderLen
+
+	// Retransmission constants
+	alpha       = 0.9
+	beta        = 2.0
+	RTOMin      = 100  // milliseconds
+	RTOMax      = 5000 // milliseconds
+	maxAttempts = 3
+	MSL 		= 60 // seconds
 )
 
 type Socket interface {
@@ -119,7 +126,7 @@ type TCPConn struct {
 	recvNext      	uint        // next byte to receive (preceded by all *consecutively* received segments)
 	readEmpty     	bool        // flag to determine if buffer is empty or not when LBR == NXT
 	canReadCond   	*sync.Cond  // for notifying when there is data to read from the buffer
-	earlyArrivals 	[]segment   // early arrivals, segments past LBR
+	earlyArrivals 	[]earlyArrival   // early arrivals, segments past LBR
 	recvFin			bool		// whether or not FIN was received (received close request)
 	recvFinSeqNum 	uint32		// the sequence number of the received FIN
 
@@ -127,9 +134,24 @@ type TCPConn struct {
 	currAckNum 		uint32 		// the sequence number of the next byte to be received (NXT in receive buffer)
 
 	timeWaitTimer 	*time.Timer // timer to close in TIME_WAIT state
+
+	// Retransmission metadata
+	retransmissionQueue []retransmission // queue of msgs to be retransmitted
+	rto                 float64          // retransmission timeout
+	srtt                float64          // smoothed round trip time
 }
 
-type segment struct {
+// Struct representing a segment that has yet to be ACKed
+type retransmission struct {
+	segment  []byte
+	attempts uint
+	timeSent time.Time
+	seqNum   uint32 // sequence number of this segment to be retransmitted
+	flags    uint8  // flags of this segment to be retransmitted
+}
+
+// Struct representing an early arrival earlyArrival read into the receive buffer
+type earlyArrival struct {
 	start uint // index in buffer of start (inclusive)
 	end   uint // index in buffer of end (exclusive)
 }
@@ -282,9 +304,9 @@ func (stack *TCPStack) Connect(addr netip.Addr, port uint16) (*TCPConn, error) {
 	stack.connsMutex.Unlock()
 
 	// Send SYN message
-	// TODO: retry?
+	// TODO: retransmit, if fails send "timed out" err to establishedChan
 	newConn.stateMutex.Lock()
-	err := newConn.sendMsg(make([]byte, 0), header.TCPFlagSyn)
+	err := newConn.sendMsg(make([]byte, 0), startSendSeqNum, header.TCPFlagSyn, false)
 	if err != nil {
 		return nil, err
 	}
@@ -293,11 +315,14 @@ func (stack *TCPStack) Connect(addr netip.Addr, port uint16) (*TCPConn, error) {
 	newConn.stateMutex.Unlock()
 
 	// Wait until connection has been established (received SYN+ACK, sent back ACK)
-	// TODO: retrying upon timing out
 	err = <-newConn.establishedChan
 	if err != nil {
 		return nil, err
 	}
+
+	// Start retransmission handling
+	go newConn.handleRetransmission()
+
 	return newConn, nil
 }
 
@@ -458,15 +483,11 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 				// drop packet, though check for RST 
 				if tcpHeader.Flags & header.TCPFlagRst == 0 {
 					// packet did not have RST set, send RST back
-					// TODO: use sendMsg with custom seq
-					oldCurrSeqNum := conn.currSeqNum
+					sendSeqNum := uint32(0)
 					if tcpHeader.Flags & header.TCPFlagAck != 0 {
-						conn.currSeqNum = tcpHeader.AckNum
-					} else {
-						conn.currSeqNum = 0
+						sendSeqNum = tcpHeader.AckNum
 					}
-					conn.sendMsg(make([]byte, 0), header.TCPFlagRst)
-					conn.currSeqNum = oldCurrSeqNum
+					conn.sendMsg(make([]byte, 0), sendSeqNum, header.TCPFlagRst, false)
 				}
 				return
 			case SYN_SENT:
@@ -475,7 +496,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					if tcpHeader.AckNum != conn.currSeqNum {
 						// ACK number was invalid, send back RST
 						if tcpHeader.Flags & header.TCPFlagRst == 0 {
-							conn.sendMsg(make([]byte, 0), header.TCPFlagRst)
+							conn.sendMsg(make([]byte, 0), conn.currSeqNum, header.TCPFlagRst, false)
 						}
 						return
 					}
@@ -492,12 +513,12 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					conn.startAckNum = tcpHeader.SeqNum
 					conn.currAckNum = tcpHeader.SeqNum + 1
 					// TODO: any segments on the retransmission queue that are thereby acknowledged should be removed
-					if tcpHeader.AckNum == conn.currSeqNum { // SYN was acked
+					if tcpHeader.Flags & header.TCPFlagAck != 0 && tcpHeader.AckNum == conn.currSeqNum { // SYN was acked
 						conn.state = ESTABLISHED
 						go conn.sendData()
 
 						// send ACK message back
-						err := conn.sendMsg(make([]byte, 0), header.TCPFlagAck)
+						err := conn.sendMsg(make([]byte, 0), conn.currSeqNum, header.TCPFlagAck, false)
 						if err != nil {
 							conn.establishedChan <- err
 						} else {
@@ -520,7 +541,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 			if !segmentValid {
 				// Send back ACK for invalid segment unless RST is set
 				if tcpHeader.Flags & header.TCPFlagRst == 0 {
-					conn.sendMsg(make([]byte, 0), header.TCPFlagAck)
+					conn.sendMsg(make([]byte, 0), conn.currSeqNum, header.TCPFlagAck, false)
 				}
 				return
 			}
@@ -529,7 +550,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 			if tcpHeader.Flags & header.TCPFlagRst != 0 {
 				if tcpHeader.SeqNum != conn.currAckNum {
 					// send back challenge ACK
-					conn.sendMsg(make([]byte, 0), header.TCPFlagAck)
+					conn.sendMsg(make([]byte, 0), conn.currSeqNum, header.TCPFlagAck, false)
 					return
 				}
 				conn.closeAndCleanUp()
@@ -539,7 +560,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 			// Check for SYN flag set
 			if tcpHeader.Flags & header.TCPFlagSyn != 0 {
 				// send back challenge ACK
-				conn.sendMsg(make([]byte, 0), header.TCPFlagAck)
+				conn.sendMsg(make([]byte, 0), conn.currSeqNum, header.TCPFlagAck, false)
 				return
 			}
 
@@ -562,11 +583,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 						}
 						tcpStack.listenersMutex.RUnlock()
 					} else { // unacceptable ACK, form and send back RST
-						// TODO: use sendMsg with custom seq
-						oldCurrSeqNum := conn.currSeqNum
-						conn.currSeqNum = tcpHeader.AckNum
-						conn.sendMsg(make([]byte, 0), header.TCPFlagRst)
-						conn.currSeqNum = oldCurrSeqNum
+						conn.sendMsg(make([]byte, 0), tcpHeader.AckNum, header.TCPFlagRst, false)
 					}
 				}
 
@@ -575,7 +592,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 				   conn.state == CLOSING {
 					// if ACK is for something not sent, send back ACK and return
 					if tcpHeader.AckNum - conn.startSeqNum > conn.currSeqNum - conn.startSeqNum {
-						conn.sendMsg(make([]byte, 0), header.TCPFlagAck)
+						conn.sendMsg(make([]byte, 0), conn.currSeqNum, header.TCPFlagAck, false)
 						return
 					}
 					
@@ -586,6 +603,17 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 						conn.sendUnacked = (conn.sendUnacked + bytesAcked) % bufferSize
 						conn.writeFull = false
 						conn.ackedCond.Broadcast()
+
+						// Check if there are any segments that can be removed from retransmission queue because they were ACKed
+						for i, retransmit := range conn.retransmissionQueue {
+							if retransmit.seqNum+uint32(len(retransmit.segment)) <= tcpHeader.AckNum {
+								conn.retransmissionQueue = append(conn.retransmissionQueue[:i], conn.retransmissionQueue[i+1:]...)
+								// reset RTO and SRTT
+								conn.srtt = (1-alpha)*conn.srtt + alpha*float64(time.Since(retransmit.timeSent).Milliseconds())
+								conn.rto = max(RTOMin, min(RTOMax, beta*conn.srtt))
+								break
+							}
+						}
 					}
 				}
 
@@ -644,14 +672,14 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 						return currInd <= conn.earlyArrivals[i].start
 					})
 					conn.earlyArrivals = append(
-						append(conn.earlyArrivals[:idx], segment{startInd, currInd}),
+						append(conn.earlyArrivals[:idx], earlyArrival{startInd, currInd}),
 						conn.earlyArrivals[idx:]...
 					)
 				}
 				if conn.recvFin && conn.currAckNum == conn.recvFinSeqNum {
 					conn.currAckNum++ // acknowledge FIN if received all other data
 				}
-				conn.sendMsg(make([]byte, 0), header.TCPFlagAck) // send back ACK
+				conn.sendMsg(make([]byte, 0), conn.currSeqNum, header.TCPFlagAck, false) // send back ACK
 			}
 
 			// Check for FIN flag set
@@ -685,7 +713,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 				if conn.currAckNum == conn.recvFinSeqNum {
 					// other data already received, can acknowledge FIN
 					conn.currAckNum++
-					conn.sendMsg(make([]byte, 0), header.TCPFlagAck) // send back ACK
+					conn.sendMsg(make([]byte, 0), conn.currSeqNum, header.TCPFlagAck, false) // send back ACK
 				}
 				conn.canReadCond.Broadcast() // signal to any blocking reads that no more data can be read
 			}
@@ -698,7 +726,7 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 				tcpStack.createTCPConn(
 					listener.listenPort, src, tcpHeader.SrcPort,
 					tcpHeader.AckNum, tcpHeader.SeqNum,
-				).sendMsg(make([]byte, 0), header.TCPFlagRst)
+				).sendMsg(make([]byte, 0), tcpHeader.AckNum, header.TCPFlagRst, false)
 				return
 			}
 			if tcpHeader.Flags & header.TCPFlagSyn != 0 {
@@ -720,8 +748,8 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 				tcpStack.connsMutex.Unlock()
 
 				// Send back SYN+ACK message
-				// TODO: retry?
-				err := newConn.sendMsg(make([]byte, 0), header.TCPFlagSyn|header.TCPFlagAck)
+				// TODO: add to retransmit queue, if not ACKed clean-up and close
+				err := newConn.sendMsg(make([]byte, 0), newConn.currSeqNum, header.TCPFlagSyn|header.TCPFlagAck, false)
 				if err != nil {
 					listener.establishedChan <- struct {
 						*TCPConn
@@ -747,11 +775,11 @@ func (conn *TCPConn) getWindowSize() uint16 {
 
 // Sends a TCP packet with the given message and flags to the given destination IP address
 // Determines and sets the header's checksum before sending
-func (conn *TCPConn) sendMsg(msg []byte, flags uint8) error {
+func (conn *TCPConn) sendMsg(msg []byte, seqNum uint32, flags uint8, addToRetransmit bool) error {
 	tcpHeader := &header.TCPFields{
 		SrcPort:    conn.srcPort,
 		DstPort:    conn.destPort,
-		SeqNum:     conn.currSeqNum,
+		SeqNum:     seqNum,
 		AckNum:     conn.currAckNum,
 		DataOffset: TcpHeaderLen,
 		Flags:      flags,
@@ -760,6 +788,16 @@ func (conn *TCPConn) sendMsg(msg []byte, flags uint8) error {
 	tcpHeader.Checksum = computeTCPChecksum(tcpHeader, conn.tcpStack.srcIP, conn.destAddr, msg)
 	headerBytes := header.TCP(make([]byte, TcpHeaderLen))
 	headerBytes.Encode(tcpHeader)
+	// Append to retransmission queue if needed
+	if addToRetransmit {
+		conn.retransmissionQueue = append(conn.retransmissionQueue, retransmission{
+			segment:  append(headerBytes, msg...),
+			attempts: 0,
+			timeSent: time.Now(),
+			seqNum:   seqNum,
+			flags:    flags,
+		})
+	}
 	return conn.tcpStack.ipStack.Send(conn.destAddr, TCPProtocolNumber, append(headerBytes, msg...))
 }
 
@@ -792,16 +830,16 @@ func (conn *TCPConn) sendData() {
 		} else {
 			conn.sendEmpty = true // if not limited, send all possible data; now empty
 		}
-		
+
 		// Send data in chunks up to max payload size
 		for startInd := uint(0); startInd < totalToSend; startInd += maxPayloadSize {
-			toSend := min(maxPayloadSize, totalToSend - startInd)
+			toSend := min(maxPayloadSize, totalToSend-startInd)
 			bytesToSend := make([]byte, toSend)
 			for i := uint(0); i < totalToSend; i++ {
 				bytesToSend[i] = conn.sendBuffer[conn.sendNext]
 				conn.sendNext = (conn.sendNext + 1) % bufferSize
 			}
-			conn.sendMsg(bytesToSend, header.TCPFlagAck)
+			conn.sendMsg(bytesToSend, conn.currSeqNum, header.TCPFlagAck, true)
 			conn.currSeqNum += uint32(toSend)
 		}
 
@@ -809,9 +847,37 @@ func (conn *TCPConn) sendData() {
 		if ((conn.state == FIN_WAIT1 || conn.state == LAST_ACK) && 
 		    !conn.sentFin && conn.sendNext == conn.sendLBW) {
 			conn.sentFin = true
-			conn.sendMsg(make([]byte, 0), header.TCPFlagFin | header.TCPFlagAck)
+			// TODO: retransmit FIN
+			conn.sendMsg(make([]byte, 0), conn.currSeqNum, header.TCPFlagFin | header.TCPFlagAck, false)
 			conn.currSeqNum++
 			return // no more data to send (beside retransmits)
+		}
+	}
+}
+
+// Retransmission handling, launched as goroutine for established connection
+func (conn *TCPConn) handleRetransmission() {
+	// Ticker for retransmission
+	ticker := time.NewTicker(time.Duration(conn.rto * float64(time.Millisecond)))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if len(conn.retransmissionQueue) > 0 {
+				// get first element from queue to retransmit
+				toRetransmit := conn.retransmissionQueue[0]
+				fmt.Println("Retransmitting segment with seq num:", toRetransmit.seqNum)
+				if toRetransmit.attempts > maxAttempts {
+					// close connection
+					conn.Close()
+					return
+				}
+				// resend segment
+				conn.sendMsg(toRetransmit.segment, toRetransmit.seqNum, header.TCPFlagAck, false)
+				// update fields since retransmission happened
+				toRetransmit.attempts++
+				toRetransmit.timeSent = time.Now()
+			}
 		}
 	}
 }
@@ -851,40 +917,42 @@ func (conn *TCPConn) closeAndCleanUp() {
 
 // Creates a TCPConn from the given arguments
 func (stack *TCPStack) createTCPConn(srcPort uint16, destAddr netip.Addr, destPort uint16,
-	startSendSeqNum uint32, startRecvSeqNum uint32) *TCPConn {
+									 startSendSeqNum uint32, startRecvSeqNum uint32) *TCPConn {
 	sendMutex := sync.Mutex{}
 	recvMutex := sync.Mutex{}
 	conn := &TCPConn{
-		tcpStack:       	stack,
-		ID:             	stack.nextSocketID,
-		state:          	CLOSED,
-		stateMutex: 		&sync.RWMutex{},
-		srcPort:        	srcPort,
-		destAddr:       	destAddr,
-		destPort:        	destPort,
-		establishedChan:	make(chan error),
-		sendMutex:      	&sendMutex,
-		sendBuffer:     	make([]byte, bufferSize),
-		sendUnacked:    	0,
-		sendNext:       	0,
-		sendLBW:        	0,
-		writeFull:      	false,
-		sendEmpty:      	true,
-		toSendCond:     	sync.NewCond(&sendMutex),
-		ackedCond:      	sync.NewCond(&sendMutex),
-		sentFin: 			false,
-		recvMutex:      	&recvMutex,
-		recvBuffer:     	make([]byte, bufferSize),
-		recvLBR:        	0,
-		recvNext:       	0,
-		readEmpty:      	true,
-		canReadCond:    	sync.NewCond(&recvMutex),
-		earlyArrivals:  	make([]segment, 0),
-		recvFin:			false,
-		startSeqNum:		startSendSeqNum,
-		currSeqNum:     	startSendSeqNum,
-		startAckNum:        startRecvSeqNum,
-		currAckNum:     	startRecvSeqNum,
+		tcpStack:       		stack,
+		ID:             		stack.nextSocketID,
+		state:          		CLOSED,
+		stateMutex: 			&sync.RWMutex{},
+		srcPort:        		srcPort,
+		destAddr:       		destAddr,
+		destPort:        		destPort,
+		establishedChan:		make(chan error),
+		sendMutex:      		&sendMutex,
+		sendBuffer:     		make([]byte, bufferSize),
+		sendUnacked:    		0,
+		sendNext:       		0,
+		sendLBW:        		0,
+		writeFull:      		false,
+		sendEmpty:      		true,
+		toSendCond:     		sync.NewCond(&sendMutex),
+		ackedCond:      		sync.NewCond(&sendMutex),
+		sentFin: 				false,
+		recvMutex:      		&recvMutex,
+		recvBuffer:     		make([]byte, bufferSize),
+		recvLBR:        		0,
+		recvNext:       		0,
+		readEmpty:      		true,
+		canReadCond:    		sync.NewCond(&recvMutex),
+		earlyArrivals:  		make([]earlyArrival, 0),
+		recvFin:				false,
+		startSeqNum:			startSendSeqNum,
+		currSeqNum:     		startSendSeqNum,
+		startAckNum:        	startRecvSeqNum,
+		currAckNum:     		startRecvSeqNum,
+		retransmissionQueue: 	make([]retransmission, 0),
+		rto:                 	RTOMin,
 	}
 	stack.nextSocketID++
 	return conn
