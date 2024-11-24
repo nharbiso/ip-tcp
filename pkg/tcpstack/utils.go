@@ -3,7 +3,6 @@ package tcpstack
 import (
 	"encoding/binary"
 	"net/netip"
-	"strings"
 
 	"github.com/google/netstack/tcpip/header"
 )
@@ -72,28 +71,4 @@ func computeTCPChecksum(tcpHdr *header.TCPFields,
 	// which seems to be the convention of the checksum algorithm
 	// in the netstack package's implementation
 	return fullChecksum ^ 0xffff
-}
-
-// Pretty-print TCP flags value as a string
-func tcpFlagsToString(flags uint8) string {
-	strMap := map[uint8]string{
-		header.TCPFlagAck: "ACK",
-		header.TCPFlagFin: "FIN",
-		header.TCPFlagPsh: "PSH",
-		header.TCPFlagRst: "RST",
-		header.TCPFlagSyn: "SYN",
-		header.TCPFlagUrg: "URG",
-	}
-
-	matches := make([]string, 0)
-
-	for b, str := range strMap {
-		if (b & flags) == b {
-			matches = append(matches, str)
-		}
-	}
-
-	ret := strings.Join(matches, "+")
-
-	return ret
 }

@@ -36,7 +36,7 @@ var cmds = []replCmd{
 	{"cl <socket ID>", "Close a socket"},
 }
 
-var conns map[uint]*tcpstack.TCPConn
+var sockets map[uint]tcpstack.Socket
 
 func main() {
 	cmdToUsage := make(map[string]string)
@@ -72,7 +72,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	conns = make(map[uint]*tcpstack.TCPConn)
+	sockets = make(map[uint]tcpstack.Socket)
 
 	scanner := bufio.NewReader(os.Stdin)
 	for {
@@ -80,7 +80,10 @@ func main() {
 		if err != nil {
 			break
 		}
-		input = input[:len(input)-1] // remove trailing newline
+		input = strings.TrimSpace(input)
+		if input == "" {
+			continue
+		}
 
 		// Handle inputted command
 		cmd := strings.Split(input, " ")
@@ -165,17 +168,24 @@ func main() {
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error creating TCP listener: %v\n", err)
 				} else {
+					sockets[listener.ID] = listener
 					fmt.Printf("Created listen socket with ID %d\n", listener.ID)
 					go func() {
 						for {
 							conn, err := listener.Accept()
 							if err != nil {
-								fmt.Fprintf(os.Stderr, "Error accepting connection: %v\n", err)
-								break
+								fmt.Fprintf(
+									os.Stderr, 
+									"Error accepting connections from socket %d: %v\n", 
+									listener.ID, err,
+								)
+								return
 							}
-							conns[conn.ID] = conn
-							fmt.Printf("New connection on socket %d => created new socket %d\n",
-								listener.ID, conn.ID)
+							sockets[conn.ID] = conn
+							fmt.Printf(
+								"New connection on socket %d => created new socket %d\n",
+								listener.ID, conn.ID,
+							)
 						}
 					}()
 				}
@@ -199,7 +209,7 @@ func main() {
 					fmt.Fprintf(os.Stderr, "Error creating TCP connection: %v\n", err)
 					break
 				}
-				conns[conn.ID] = conn
+				sockets[conn.ID] = conn
 				fmt.Printf("Created new socket with ID %d\n", conn.ID)
 			}
 		} else if cmd[0] == "s" {
@@ -211,14 +221,20 @@ func main() {
 					fmt.Fprintf(os.Stderr, "Error parsing socket ID: %v\n", err)
 					continue
 				}
-				conn, ok := conns[uint(id)]
+				socket, ok := sockets[uint(id)]
 				if !ok {
-					fmt.Fprintf(os.Stderr, "Invalid socket ID\n")
+					fmt.Fprintf(os.Stderr, "Error: invalid socket ID\n")
+					continue
+				}
+				conn, ok := socket.(*tcpstack.TCPConn)
+				if !ok {
+					fmt.Fprintf(os.Stderr, "Error: socket is not a TCPConn\n")
 					continue
 				}
 				num, err := conn.Write([]byte(strings.Join(cmd[2:], " ")))
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error sending data: %v\n", err)
+					continue
 				}
 				fmt.Printf("Sent %d bytes\n", num)
 			}
@@ -231,9 +247,14 @@ func main() {
 					fmt.Fprintf(os.Stderr, "Error parsing socket ID: %v\n", err)
 					continue
 				}
-				conn, ok := conns[uint(id)]
+				socket, ok := sockets[uint(id)]
 				if !ok {
-					fmt.Fprintf(os.Stderr, "Invalid socket ID\n")
+					fmt.Fprintf(os.Stderr, "Error: invalid socket ID\n")
+					continue
+				}
+				conn, ok := socket.(*tcpstack.TCPConn)
+				if !ok {
+					fmt.Fprintf(os.Stderr, "Error: socket is not a TCPConn\n")
 					continue
 				}
 				num, err := strconv.ParseUint(cmd[2], 10, 32)
@@ -245,8 +266,28 @@ func main() {
 				bytesRead, err := conn.Read(buf)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error reading data: %v\n", err)
+					continue
 				}
 				fmt.Printf("Received %d bytes: %s\n", bytesRead, string(buf[:bytesRead]))
+			}
+		} else if cmd[0] == "cl" {
+			if len(cmd) != 2 {
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
+			} else {
+				id, err := strconv.ParseUint(cmd[1], 10, 32)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing socket ID: %v\n", err)
+					continue
+				}
+				conn, ok := sockets[uint(id)]
+				if !ok {
+					fmt.Fprintf(os.Stderr, "Invalid socket ID\n")
+					continue
+				}
+				err = conn.Close()
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error closing socket: %v\n", err)
+				}
 			}
 		} else {
 			fmt.Printf("Invalid command: %s\n", input)
