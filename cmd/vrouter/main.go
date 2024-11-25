@@ -13,8 +13,9 @@ import (
 
 type replCmd struct {
 	usage string
-	desc string
+	desc  string
 }
+
 var cmds = []replCmd{
 	{"help", "Display all commands"},
 	{"exit", "Terminate this program"},
@@ -23,8 +24,9 @@ var cmds = []replCmd{
 	{"up <ifname>", "Enable an interface"},
 	{"down <ifname>", "Disable an interface"},
 	{"send <dst IP> <message>", "Send a test packet"},
+	{"sf <file> <IP> <port>", "Send a file"},
+	{"rf <file> <port>", "Receive a file"},
 }
-
 
 func main() {
 	cmdToUsage := make(map[string]string)

@@ -175,8 +175,8 @@ func main() {
 							conn, err := listener.Accept()
 							if err != nil {
 								fmt.Fprintf(
-									os.Stderr, 
-									"Error accepting connections from socket %d: %v\n", 
+									os.Stderr,
+									"Error accepting connections from socket %d: %v\n",
 									listener.ID, err,
 								)
 								return
@@ -288,6 +288,35 @@ func main() {
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error closing socket: %v\n", err)
 				}
+			}
+		} else if cmd[0] == "sf" {
+			if len(cmd) != 4 {
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
+			} else {
+				file := cmd[1]
+				dstIP, err := netip.ParseAddr(cmd[2])
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing IP address: %v\n", err)
+					continue
+				}
+				port, err := strconv.ParseUint(cmd[3], 10, 16)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing port: %v\n", err)
+					continue
+				}
+				go tcpStack.SendFile(file, dstIP, uint16(port))
+			}
+		} else if cmd[0] == "rf" {
+			if len(cmd) != 3 {
+				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
+			} else {
+				file := cmd[1]
+				port, err := strconv.ParseUint(cmd[2], 10, 16)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing port: %v\n", err)
+					continue
+				}
+				go tcpStack.RecvFile(file, uint16(port))
 			}
 		} else {
 			fmt.Printf("Invalid command: %s\n", input)
