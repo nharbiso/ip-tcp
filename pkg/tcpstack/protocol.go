@@ -102,6 +102,7 @@ type TCPConn struct {
 
 	// Channels for notifying blocking methods
 	establishedChan chan error // channel for notifying Connect() that connection was established
+	zwpChan         chan bool  // channel for notifying zwp-ing send that window is open
 
 	// Sending buffer and metadata
 	sendMutex   *sync.Mutex // for modifying fields related to sending in thread-safe manner
@@ -496,6 +497,7 @@ func (stack *TCPStack) SendFile(filepath string, dstIP netip.Addr, port uint16) 
 			return
 		}
 		bytesSent += n
+		fmt.Printf("Sent %d bytes so far\n", bytesSent)
 	}
 	fmt.Printf("Sent %d bytes\n", bytesSent)
 }
@@ -599,6 +601,12 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 
 			// Update window size appropriately
 			newWinSize := uint(tcpHeader.WindowSize)
+			if newWinSize != conn.recvrWindow {
+				conn.ackedCond.Broadcast()
+				if conn.state == ESTABLISHED {
+					conn.zwpChan <- true
+				}
+			}
 			if newWinSize != conn.recvrWindow {
 				conn.ackedCond.Broadcast()
 			}
@@ -953,24 +961,60 @@ func (conn *TCPConn) sendData() {
 			return
 		}
 
-		maxToSend := conn.recvrWindow - diffBufPtrs(conn.sendUnacked, conn.sendNext)
-		totalToSend := diffBufPtrs(conn.sendNext, conn.sendLBW)
-		if totalToSend > maxToSend {
-			totalToSend = maxToSend // limit amount of bytes in flight based on receiver's window
-		} else {
-			conn.sendEmpty = true // if not limited, send all possible data; now empty
-		}
-
-		// Send data in chunks up to max payload size
-		for startInd := uint(0); startInd < totalToSend; startInd += maxPayloadSize {
-			toSend := min(maxPayloadSize, totalToSend-startInd)
-			bytesToSend := make([]byte, toSend)
-			for i := uint(0); i < totalToSend; i++ {
-				bytesToSend[i] = conn.sendBuffer[conn.sendNext]
-				conn.sendNext = (conn.sendNext + 1) % bufferSize
+		if conn.recvrWindow == 0 {
+			// zero window probing
+			// make packet
+			fmt.Println("Zero window probing")
+			byteToSend := make([]byte, 1)
+			byteToSend[0] = conn.sendBuffer[conn.sendNext]
+			tcpHeader := &header.TCPFields{
+				SrcPort:    conn.srcPort,
+				DstPort:    conn.destPort,
+				SeqNum:     conn.currSeqNum,
+				AckNum:     conn.currAckNum,
+				DataOffset: TcpHeaderLen,
+				Flags:      header.TCPFlagAck,
+				WindowSize: conn.getWindowSize(),
 			}
-			conn.sendMsg(bytesToSend, conn.currSeqNum, header.TCPFlagAck, true)
-			conn.currSeqNum += uint32(toSend)
+			tcpHeader.Checksum = computeTCPChecksum(tcpHeader, conn.tcpStack.srcIP, conn.destAddr, byteToSend)
+			headerBytes := header.TCP(make([]byte, TcpHeaderLen))
+			headerBytes.Encode(tcpHeader)
+
+			zwpInterval := time.NewTicker(500 * time.Millisecond)
+			defer zwpInterval.Stop()
+		zwp:
+			for {
+				select {
+				case <-zwpInterval.C:
+					conn.tcpStack.ipStack.Send(conn.destAddr, TCPProtocolNumber, append(headerBytes, byteToSend...))
+				case <-conn.zwpChan:
+					if conn.recvrWindow > 0 {
+						break zwp
+					}
+				}
+			}
+			// broken out only once ZWP has ended, so packet has been received and we can increment next
+			conn.sendNext = (conn.sendNext + 1) % bufferSize
+		} else {
+			maxToSend := conn.recvrWindow - diffBufPtrs(conn.sendUnacked, conn.sendNext)
+			totalToSend := diffBufPtrs(conn.sendNext, conn.sendLBW)
+			if totalToSend > maxToSend {
+				totalToSend = maxToSend // limit amount of bytes in flight based on receiver's window
+			} else {
+				conn.sendEmpty = true // if not limited, send all possible data; now empty
+			}
+
+			// Send data in chunks up to max payload size
+			for startInd := uint(0); startInd < totalToSend; startInd += maxPayloadSize {
+				toSend := min(maxPayloadSize, totalToSend-startInd)
+				bytesToSend := make([]byte, toSend)
+				for i := uint(0); i < toSend; i++ {
+					bytesToSend[i] = conn.sendBuffer[conn.sendNext]
+					conn.sendNext = (conn.sendNext + 1) % bufferSize
+				}
+				conn.sendMsg(bytesToSend, conn.currSeqNum, header.TCPFlagAck, true)
+				conn.currSeqNum += uint32(toSend)
+			}
 		}
 
 		// If CLOSE has been initiated and sent all data in buffer, send FIN+ACK
@@ -1002,7 +1046,7 @@ func (conn *TCPConn) handleRetransmission() {
 				fmt.Println("Retransmitting segment with seq num:", toRetransmit.seqNum)
 				if toRetransmit.attempts > maxAttempts {
 					// close connection
-					conn.Close()
+					conn.lockCloseAndCleanUp()
 					return
 				}
 				// resend segment
@@ -1062,6 +1106,7 @@ func (stack *TCPStack) createTCPConn(srcPort uint16, destAddr netip.Addr, destPo
 		destAddr:            destAddr,
 		destPort:            destPort,
 		establishedChan:     make(chan error),
+		zwpChan:             make(chan bool, 1),
 		sendMutex:           &sendMutex,
 		sendBuffer:          make([]byte, bufferSize),
 		sendUnacked:         0,
