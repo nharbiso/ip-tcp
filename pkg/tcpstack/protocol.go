@@ -5,10 +5,8 @@ import (
 	"io"
 	"ip/pkg/ipstack"
 	"ip/pkg/lnxconfig"
-	"log"
 	"math"
 	"net/netip"
-	"os"
 	"slices"
 	"sort"
 	"sync"
@@ -18,30 +16,6 @@ import (
 
 	"github.com/google/netstack/tcpip/header"
 )
-
-var loggingEnabled bool = false
-
-type Logger struct {
-	enabled bool
-	logger  *log.Logger
-}
-
-var logger *Logger = &Logger{
-	enabled: loggingEnabled,
-	logger:  log.New(os.Stdout, "", 0),
-}
-
-func (l *Logger) Println(v ...interface{}) {
-	if l.enabled {
-		l.logger.Println(v...)
-	}
-}
-
-func (l *Logger) Printf(format string, v ...interface{}) {
-	if l.enabled {
-		l.logger.Printf(format, v...)
-	}
-}
 
 // -----------------------------------------------------------------------------
 // Custom types representing the TCP stack
@@ -512,7 +486,6 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 			// Update window size appropriately
 			newWinSize := uint(tcpHeader.WindowSize)
 			if newWinSize != conn.recvrWindow {
-				logger.Printf("New window size: %d, old: %d, state: %s\n", newWinSize, conn.recvrWindow, getStatusStr(conn.state))
 				conn.ackedCond.Broadcast()
 				for len(conn.zwpChan) > 0 {
 					<-conn.zwpChan // drain channel if wasn't in ZWP state
@@ -644,7 +617,6 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					bytesAcked := bytesInFlight - uint(conn.currSeqNum-tcpHeader.AckNum)
 					// Compare received ACK number with current SEQ number
 					if 0 < bytesAcked && bytesAcked <= bytesInFlight { // bytes were ACKed!
-						logger.Printf("ACKed %d bytes!\n", bytesAcked)
 						conn.sendUnacked = (conn.sendUnacked + bytesAcked) % bufferSize
 						conn.writeFull = false
 						conn.ackedCond.Broadcast()
@@ -691,14 +663,9 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 				}
 
 				if recvBufOffset == 0 { // received data is contiguous with previously received data
-					logger.Printf("got continuous packet with rel seq num %d-%d\n", 
-						tcpHeader.SeqNum - conn.startAckNum, 
-						tcpHeader.SeqNum - conn.startAckNum + uint32(len(tcpPayload)))
-					logger.Printf("recv NXT at %d\n", conn.recvNext)
 					// Coalesce bytes able to be read with any early arrivals
 					maxCoalescedInd := -1
 					for i, earlyArrival := range conn.earlyArrivals {
-						logger.Printf("continuous packet in buffer from %d-%d, checking with early arrival %d-%d", startInd, currInd, earlyArrival.start, earlyArrival.end)
 						if currInd != earlyArrival.start {
 							break
 						}
@@ -712,7 +679,6 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 					if startInd == currInd { // wrapped around in buffer
 						bytesCanRead = bufferSize
 					}
-					logger.Printf("able to coalesce to ACK %d bytes!", bytesCanRead)
 					conn.currAckNum += uint32(bytesCanRead)
 					conn.recvNext = (conn.recvNext + bytesCanRead) % bufferSize
 
@@ -721,14 +687,9 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 						conn.canReadCond.Broadcast()
 					}
 				} else { // not contiguous, add to early arrivals sorted in increasing order
-					logger.Printf("got early arrival with rel seq num: %d-%d\n",
-						tcpHeader.SeqNum - conn.startAckNum, 
-						tcpHeader.SeqNum - conn.startAckNum + uint32(len(tcpPayload)))
-					logger.Printf("recv NXT at %d\n", conn.recvNext)
 					idx := sort.Search(len(conn.earlyArrivals), func(i int) bool {
 						return startInd - conn.recvNext <= conn.earlyArrivals[i].start - conn.recvNext
 					})
-					logger.Printf("placed in buffer from %d-%d, at index %d\n", startInd, currInd, idx)
 					conn.earlyArrivals = append(
 						append(conn.earlyArrivals[:idx], earlyArrival{startInd, currInd}),
 						conn.earlyArrivals[idx:]...,
@@ -880,7 +841,6 @@ func (conn *TCPConn) sendData() {
 
 		// If receiver window is 0 but have bytes to send, start ZWP
 		if conn.recvrWindow == 0 {
-			logger.Println("ZWP before blocking until in window")
 			conn.handleZWP()
 			// If probe byte was only data to send, wait for more data to send
 			if conn.sendEmpty {
@@ -888,17 +848,12 @@ func (conn *TCPConn) sendData() {
 			}
 		}
 
-		logger.Println("blocking until can send data")
-		logger.Printf("bytes in flight: %d, receiver window: %d\n", conn.getBytesInFlight(), conn.recvrWindow)
-		logger.Printf("UNA: %d, NXT: %d, LBW: %d, writeFull: %v, sendEmpty: %v\n", conn.sendUnacked, conn.sendNext, conn.sendLBW, conn.writeFull, conn.sendEmpty)
-
 		// Block until we can send data (bytes in flight < receiver's window size)
 		for conn.getBytesInFlight() == conn.recvrWindow && conn.state != CLOSED {
 			conn.ackedCond.Wait()
 
 			// If receiver window is 0 but have bytes to send, start ZWP
 			if conn.recvrWindow == 0 {
-				logger.Println("ZWP while blocking until in window")
 				conn.handleZWP()
 				// If probe byte was only data to send, wait for more data to send
 				if conn.sendEmpty {
@@ -910,18 +865,13 @@ func (conn *TCPConn) sendData() {
 			return
 		}
 
-		logger.Printf("calculating data to send\n")
-		logger.Printf("bytes in flight: %d, receiver window: %d\n", conn.getBytesInFlight(), conn.recvrWindow)
-		logger.Printf("UNA: %d, NXT: %d, LBW: %d, writeFull: %v, sendEmpty: %v\n", conn.sendUnacked, conn.sendNext, conn.sendLBW, conn.writeFull, conn.sendEmpty)
 		maxToSend := conn.recvrWindow - conn.getBytesInFlight()
 		totalToSend := conn.getNumBytesToSend()
 		if totalToSend > maxToSend {
-			logger.Printf("limited to sending %d bytes\n", maxToSend)
 			totalToSend = maxToSend // limit amount of bytes in flight based on receiver's window
 		} else {
 			conn.sendEmpty = true // if not limited, send all possible data; now empty
 		}
-		logger.Printf("sending %d total bytes now with starting rel seq num %d\n", totalToSend, conn.currSeqNum - conn.startSeqNum)
 
 		// Send data in chunks up to max payload size
 		for startInd := uint(0); startInd < totalToSend; startInd += maxPayloadSize {
@@ -931,7 +881,6 @@ func (conn *TCPConn) sendData() {
 				bytesToSend[i] = conn.sendBuffer[conn.sendNext]
 				conn.sendNext = (conn.sendNext + 1) % bufferSize
 			}
-			logger.Printf("sending packet with %d bytes with rel seq num %d\n", toSend, conn.currSeqNum - conn.startSeqNum)
 			conn.sendMsg(bytesToSend, conn.currSeqNum, header.TCPFlagAck, true)
 			conn.currSeqNum += uint32(toSend)
 		}
@@ -988,7 +937,6 @@ zwpLoop:
 			}
 		}
 	}
-	logger.Println("exited ZWP")
 }
 
 // Retransmission handling, launched as goroutine for established connection
@@ -1012,7 +960,6 @@ func (conn *TCPConn) handleRetransmission() {
 				if toRetransmit.attempts > maxAttempts { // close connection if exceeded max attempts
 					conn.retransMutex.RUnlock()
 					conn.stateMutex.RLock()
-					logger.Printf("too many retransmits, cleaning up conn in state %s\n", getStatusStr(conn.state))
 					if conn.state == SYN_SENT { // if was an attempted Connect(), notify user
 						conn.establishedChan <- fmt.Errorf("timed out")
 					}
@@ -1020,7 +967,7 @@ func (conn *TCPConn) handleRetransmission() {
 					conn.lockCloseAndCleanUp()
 					return
 				}
-				logger.Printf("Retransmitting segment (%d) with rel seq num %d\n", toRetransmit.attempts, toRetransmit.seqNum - conn.startSeqNum)
+
 				// Resend segment
 				conn.sendMsg(toRetransmit.segment, toRetransmit.seqNum, toRetransmit.flags, false)
 				toRetransmit.attempts++
@@ -1037,7 +984,6 @@ func (conn *TCPConn) handleRetransmission() {
 
 // Checks if there are any segments that can be removed from retransmission queue because they were ACKed
 func (conn *TCPConn) removeRetransmissions(ackNum uint32) {
-	logger.Printf("removing retransmissions for conn %d, ack %d\n", conn.ID, ackNum)
 	mostRecentAcked := -1
 	var notRetransmitted *retransmission = nil
 	conn.retransMutex.Lock()
@@ -1045,7 +991,6 @@ func (conn *TCPConn) removeRetransmissions(ackNum uint32) {
 		UNA := conn.retransmissionQueue[0].seqNum
 		for i, retransmit := range conn.retransmissionQueue {
 			if retransmit.seqNum - UNA < ackNum - UNA && ackNum - UNA <= conn.currSeqNum - UNA { // TODO: partial ACK?
-				logger.Printf("removed retranmission with rel seq num %d\n", retransmit.seqNum - conn.startSeqNum)
 				mostRecentAcked = i
 				if retransmit.attempts == 1 {
 					notRetransmitted = retransmit

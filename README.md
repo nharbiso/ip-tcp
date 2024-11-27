@@ -29,3 +29,25 @@ For each host, we ran one goroutine for each interface (running `interfaceListen
 ### Handling IP packets
 
 IP packets were handled by the goroutine for the interface receiving the packet (see above). First, we checked if the interface was disabled, dropping the packet if so. Otherwise, we parsed the IP header, and then verified its checksum and that the TTL was not 0 (dropping the packet if the latter condition did not hold). We then checked if the packet was meant for the current host, checking if the destination IP of the packet matched that of any of the host's interfaces, and if so calling the appropriate packet-receiving handler for the packet's protocol number. Otherwise, we decremented the TTL of the packet, recomputed/restored its checksum, and then consulted the routing table to find the route to send the packet onwards to its destination IP.
+
+## TCP
+
+### Key data structure for representing connections
+
+
+
+### Use of goroutines and their interaction with each other and data structures
+
+
+
+### Reflection
+
+
+
+### Bugs
+
+No known ones! :)
+
+
+### Peformance Evaluation and Annotations
+
