@@ -62,14 +62,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	stack, err := ipstack.InitIPStack(ipConfig)
+	ipStack, err := ipstack.InitIPStack(ipConfig)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error initializing IP stack: %v", err)
 		os.Exit(1)
 	}
-	stack.RegisterRecvHandler(ipstack.TestProtocolNum, ipstack.TestProtocolHandler)
+	ipStack.RegisterRecvHandler(ipstack.TestProtocolNum, ipstack.TestProtocolHandler)
 
-	tcpStack, err := tcpstack.InitTCPStack(stack)
+	tcpStack, err := tcpstack.InitTCPStack(ipStack, ipConfig)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error initializing TCP stack: %v", err)
 		os.Exit(1)
@@ -106,25 +106,25 @@ func main() {
 			if len(cmd) != 1 {
 				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
-				stack.PrintInterfaces()
+				ipStack.PrintInterfaces()
 			}
 		} else if cmd[0] == "ln" {
 			if len(cmd) != 1 {
 				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
-				stack.PrintNeighbors()
+				ipStack.PrintNeighbors()
 			}
 		} else if cmd[0] == "lr" {
 			if len(cmd) != 1 {
 				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
-				stack.PrintRoutes()
+				ipStack.PrintRoutes()
 			}
 		} else if cmd[0] == "down" {
 			if len(cmd) != 2 {
 				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
-				err := stack.DisableInterface(cmd[1])
+				err := ipStack.DisableInterface(cmd[1])
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				}
@@ -133,7 +133,7 @@ func main() {
 			if len(cmd) != 2 {
 				fmt.Printf("Usage: %s\n", cmdToUsage[cmd[0]])
 			} else {
-				err := stack.EnableInterface(cmd[1])
+				err := ipStack.EnableInterface(cmd[1])
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				}
@@ -147,7 +147,7 @@ func main() {
 					fmt.Fprintf(os.Stderr, "Error parsing destination address: %v\n", err)
 					continue
 				}
-				err = stack.Send(dstAddr, ipstack.TestProtocolNum, []byte(strings.Join(cmd[2:], " ")))
+				err = ipStack.Send(dstAddr, ipstack.TestProtocolNum, []byte(strings.Join(cmd[2:], " ")))
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error sending message: %v\n", err)
 				}
