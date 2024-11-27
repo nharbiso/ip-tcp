@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"flag"
 	"fmt"
+	"io"
 	"ip/pkg/ipstack"
 	"ip/pkg/lnxconfig"
 	"ip/pkg/tcpstack"
@@ -37,6 +38,8 @@ var cmds = []replCmd{
 }
 
 var sockets map[uint]tcpstack.Socket
+
+const chunkSize = 1000
 
 func main() {
 	cmdToUsage := make(map[string]string)
@@ -207,7 +210,7 @@ func main() {
 				conn, err := tcpStack.Connect(ip, uint16(port))
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error creating TCP connection: %v\n", err)
-					break
+					continue
 				}
 				sockets[conn.ID] = conn
 				fmt.Printf("Created new socket with ID %d\n", conn.ID)
@@ -304,7 +307,7 @@ func main() {
 					fmt.Fprintf(os.Stderr, "Error parsing port: %v\n", err)
 					continue
 				}
-				go tcpStack.SendFile(file, dstIP, uint16(port))
+				go SendFile(tcpStack, file, dstIP, uint16(port))
 			}
 		} else if cmd[0] == "rf" {
 			if len(cmd) != 3 {
@@ -316,13 +319,108 @@ func main() {
 					fmt.Fprintf(os.Stderr, "Error parsing port: %v\n", err)
 					continue
 				}
-				go tcpStack.RecvFile(file, uint16(port))
+				go RecvFile(tcpStack, file, uint16(port))
 			}
 		} else {
 			fmt.Printf("Invalid command: %s\n", input)
 			fmt.Printf("Available commands:\n%s", usageStr)
 		}
 	}
+}
+
+// Established a connection with the given IP and port, and sends the contents
+// of the given file over the connection
+func SendFile(tcpStack *tcpstack.TCPStack, filepath string, dstIP netip.Addr, port uint16) {
+	// Check for file existing and read contents
+	fileContents, err := os.ReadFile(filepath)
+	if err != nil {
+		fmt.Printf("Error reading file: %v\n", err)
+		return
+	}
+
+	// Establish connection
+	conn, err := tcpStack.Connect(dstIP, port)
+	if err != nil {
+		fmt.Printf("Error establishing connection: %v\n", err)
+		return
+	}
+
+	bytesSent := 0
+	for i := 0; i < len(fileContents); i += chunkSize {
+		end := min(i + chunkSize, len(fileContents))
+		nSent, err := conn.Write(fileContents[i:end])
+		if err != nil {
+			fmt.Printf("Error writing to connection: %v\n", err)
+			err = conn.Close()
+			if err != nil {
+				fmt.Printf("Error closing connection: %v\n", err)
+			}
+			return
+		}
+		bytesSent += nSent
+	}
+	err = conn.Close()
+	if err != nil {
+		fmt.Printf("Error closing connection: %v\n", err)
+	}
+	fmt.Printf("Sent %d bytes\n", bytesSent)
+}
+
+// Listens a connection on the given port to read the the contents of a file,
+// to be outputted at the given file path
+func RecvFile(tcpStack *tcpstack.TCPStack, filepath string, port uint16) {
+	// Establish listener
+	listener, err := tcpStack.Listen(port)
+	if err != nil {
+		fmt.Printf("Error listening on port %d: %v\n", port, err)
+		return
+	}
+	defer func() {
+		err = listener.Close()
+		if err != nil {
+			fmt.Printf("Error closing listener: %v\n", err)
+		}
+	}()
+
+	// Accept connection
+	conn, err := listener.Accept()
+	if err != nil {
+		fmt.Printf("Error accepting connection: %v\n", err)
+		return
+	}
+	defer func() {
+		err = conn.Close()
+		if err != nil {
+			fmt.Printf("Error closing connection: %v\n", err)
+		}
+	}()
+
+	// Open file
+	file, err := os.Create(filepath)
+	if err != nil {
+		fmt.Printf("Error opening file: %v\n", err)
+		return
+	}
+	defer file.Close()
+
+	bytesReceived := 0
+	for { // Loop reading file contents until done or error
+		buf := make([]byte, chunkSize)
+		nRead, readErr := conn.Read(buf)
+		if readErr != nil && readErr != io.EOF {
+			fmt.Printf("Error reading from connection: %v\n", err)
+			break
+		}
+		_, err := file.Write(buf[:nRead])
+		if err != nil {
+			fmt.Printf("Error writing to file: %v\n", err)
+		}
+		bytesReceived += nRead
+		if readErr == io.EOF {
+			break
+		}
+	}
+	fmt.Printf("Received %d bytes\n", bytesReceived)
 }
 
 func getUsageStr() string {

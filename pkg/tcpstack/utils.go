@@ -11,7 +11,6 @@ const (
 	TcpHeaderLen         = header.TCPMinimumSize
 	TcpPseudoHeaderLen   = 12
 	IpProtoTcp           = header.TCPProtocolNumber
-	MaxVirtualPacketSize = 1400
 )
 
 // Build a TCPFields struct from the TCP byte array
@@ -29,7 +28,7 @@ func parseTCPHeader(b []byte) header.TCPFields {
 	}
 }
 
-// The TCP checksum is computed based on a "pesudo-header" that
+// The TCP checksum is computed based on a "pseudo-header" that
 // combines the (virtual) IP source and destination address, protocol value,
 // as well as the TCP header and payload
 //

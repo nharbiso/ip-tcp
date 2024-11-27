@@ -12,7 +12,9 @@ vhost: cmd/vhost/main.go $(IPDEPS) $(TCPDEPS)
 
 vrouter: cmd/vrouter/main.go $(IPDEPS)
 	go build ./cmd/$@
-	
+
+testdata:
+	dd if=/dev/urandom of=testdata bs=1M count=1
 
 clean:
 	rm -rf $(EXECS)
