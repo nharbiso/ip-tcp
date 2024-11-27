@@ -75,7 +75,7 @@ const (
 	beta        = 2.0
 	RTOMin      = 100  // milliseconds
 	RTOMax      = 5000 // milliseconds
-	maxAttempts = 3
+	maxAttempts = 5
 	MSL         = 60 // seconds
 )
 
@@ -330,7 +330,6 @@ func (stack *TCPStack) Connect(addr netip.Addr, port uint16) (*TCPConn, error) {
 	stack.connsMutex.Unlock()
 
 	// Send SYN message
-	// TODO: retransmit, if fails send "timed out" err to establishedChan
 	newConn.stateMutex.Lock()
 	err := newConn.sendMsg(make([]byte, 0), startSendSeqNum, header.TCPFlagSyn, true)
 	if err != nil {
@@ -428,9 +427,9 @@ func (conn *TCPConn) Write(data []byte) (int, error) {
 
 		conn.sendBuffer[conn.sendLBW] = data[i]
 		conn.sendLBW = (conn.sendLBW + 1) % bufferSize
-		logger.Printf("writing %d byte into buffer at %d!\n", i+1, conn.sendLBW)
+		// logger.Printf("writing %d byte into buffer at %d!\n", i+1, conn.sendLBW)
 		if conn.sendLBW == conn.sendUnacked { // filled space in buffer reserved for sending
-			logger.Println("buffer is now full :(")
+			// logger.Println("buffer is now full :(")
 			conn.writeFull = true
 			if conn.sendEmpty {
 				conn.sendEmpty = false
@@ -670,6 +669,9 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 
 			// Examine payload (based on segment checking earlier, at least part can be placed in buffer)
 			if len(tcpPayload) > 0 && (conn.state == ESTABLISHED || conn.state == FIN_WAIT1 || conn.state == FIN_WAIT2) {
+				logger.Printf("received packet with rel SEQ %d-%d\n", 
+					tcpHeader.SeqNum - conn.startAckNum, 
+					tcpHeader.SeqNum - conn.startAckNum + uint32(len(tcpPayload)) - 1)
 				// Find position past NXT where valid part of segment would be in buffer
 				payloadOffset := conn.currAckNum - tcpHeader.SeqNum
 				if payloadOffset >= uint32(len(tcpPayload)) {
@@ -710,8 +712,9 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 						conn.canReadCond.Broadcast()
 					}
 				} else { // not contiguous, add to early arrivals sorted in increasing order
+					logger.Printf("got early arrival with rel seq num: %d\n", tcpHeader.SeqNum - conn.startAckNum)
 					idx := sort.Search(len(conn.earlyArrivals), func(i int) bool {
-						return currInd <= conn.earlyArrivals[i].start
+						return currInd - conn.recvNext <= conn.earlyArrivals[i].start - conn.recvNext
 					})
 					conn.earlyArrivals = append(
 						append(conn.earlyArrivals[:idx], earlyArrival{startInd, currInd}),
@@ -770,7 +773,6 @@ func getTCPHandler(tcpStack *TCPStack) ipstack.HandlerFunc {
 				tcpStack.connsMutex.Unlock()
 
 				// Send back SYN+ACK message
-				// TODO: add to retransmit queue, if not ACKed clean-up and close
 				err := newConn.sendMsg(make([]byte, 0), newConn.currSeqNum, header.TCPFlagSyn|header.TCPFlagAck, true)
 				if err != nil {
 					listener.establishedChan <- struct {
@@ -903,7 +905,7 @@ func (conn *TCPConn) sendData() {
 		} else {
 			conn.sendEmpty = true // if not limited, send all possible data; now empty
 		}
-		logger.Printf("sending %d total bytes now\n", totalToSend)
+		logger.Printf("sending %d total bytes now with starting rel seq num %d\n", totalToSend, conn.currSeqNum - conn.startSeqNum)
 
 		// Send data in chunks up to max payload size
 		for startInd := uint(0); startInd < totalToSend; startInd += maxPayloadSize {
@@ -913,7 +915,7 @@ func (conn *TCPConn) sendData() {
 				bytesToSend[i] = conn.sendBuffer[conn.sendNext]
 				conn.sendNext = (conn.sendNext + 1) % bufferSize
 			}
-			logger.Printf("sending packet with %d bytes\n", toSend)
+			logger.Printf("sending packet with %d bytes with rel seq num %d\n", toSend, conn.currSeqNum - conn.startSeqNum)
 			conn.sendMsg(bytesToSend, conn.currSeqNum, header.TCPFlagAck, true)
 			conn.currSeqNum += uint32(toSend)
 		}
@@ -927,7 +929,6 @@ func (conn *TCPConn) sendData() {
 			} else { // CLOSE-WAIT
 				conn.state = LAST_ACK
 			}
-			// TODO: retransmit FIN
 			conn.sendMsg(make([]byte, 0), conn.currSeqNum, header.TCPFlagFin|header.TCPFlagAck, true)
 			conn.currSeqNum++
 			conn.stateMutex.Unlock();
@@ -985,7 +986,7 @@ func (conn *TCPConn) handleRetransmission() {
 			if len(conn.retransmissionQueue) > 0 {
 				// get first element from queue to retransmit
 				toRetransmit := conn.retransmissionQueue[0]
-				if toRetransmit.attempts >= maxAttempts {
+				if toRetransmit.attempts > maxAttempts {
 					// close connection
 					conn.stateMutex.RLock()
 					logger.Printf("too many retransmits, cleaning up conn in state %s\n", getStatusStr(conn.state))
@@ -996,7 +997,7 @@ func (conn *TCPConn) handleRetransmission() {
 					conn.lockCloseAndCleanUp()
 					return
 				}
-				logger.Printf("Retransmitting segment (%d) with seq num %d\n", toRetransmit.attempts, toRetransmit.seqNum)
+				logger.Printf("Retransmitting segment (%d) with rel seq num %d\n", toRetransmit.attempts, toRetransmit.seqNum - conn.startSeqNum)
 				// resend segment
 				conn.sendMsg(toRetransmit.segment, toRetransmit.seqNum, toRetransmit.flags, false)
 				// update fields since retransmission happened
@@ -1010,16 +1011,22 @@ func (conn *TCPConn) handleRetransmission() {
 // Checks if there are any segments that can be removed from retransmission queue because they were ACKed
 func (conn *TCPConn) removeRetransmissions(ackNum uint32) {
 	logger.Printf("removing retransmissions for ack %d\n", ackNum)
+	segmentAcked := false
+	mostRecentAcked := 0
 	for i, retransmit := range conn.retransmissionQueue {
-		if retransmit.seqNum <= ackNum {
-			logger.Printf("removed retranmission with seq %d\n", retransmit.seqNum)
-			conn.retransmissionQueue = append(conn.retransmissionQueue[:i], conn.retransmissionQueue[i+1:]...)
-			// reset RTO and SRTT
-			conn.srtt = (1-alpha)*conn.srtt + alpha*float64(time.Since(retransmit.timeSent).Milliseconds())
-			conn.rto = max(RTOMin, min(RTOMax, beta*conn.srtt))
-			conn.rtoIntervalChannel <- conn.rto // send interval update to channel
-			break
+		if retransmit.seqNum < ackNum { // TODO: partial ACK?
+			logger.Printf("removed retranmission with rel seq num %d\n", retransmit.seqNum - conn.startSeqNum)
+			segmentAcked = true
+			mostRecentAcked = i
 		}
+	}
+	if segmentAcked {
+		// reset RTO and SRTT
+		RTT := float64(time.Since(conn.retransmissionQueue[mostRecentAcked].timeSent).Milliseconds())
+		conn.srtt = (1-alpha)*conn.srtt + alpha*RTT
+		conn.rto = max(RTOMin, min(RTOMax, beta*conn.srtt))
+		conn.rtoIntervalChannel <- conn.rto // send interval update to channel
+		conn.retransmissionQueue = conn.retransmissionQueue[mostRecentAcked+1:]
 	}
 }
 
