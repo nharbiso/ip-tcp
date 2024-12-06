@@ -323,6 +323,8 @@ func (stack *TCPStack) Connect(addr netip.Addr, port uint16) (*TCPConn, error) {
 		isEmpty: true,
 		seqNum:  startSendSeqNum,
 		flags:   header.TCPFlagSyn,
+		attempts: 1,
+		timeSent: time.Now(),
 	}
 	err := newConn.sendMsg(connectSyn, true)
 	if err != nil {
@@ -947,20 +949,16 @@ func (conn *TCPConn) sendData() {
 		// Send data in chunks up to max payload size
 		for startInd := uint(0); startInd < totalToSend; startInd += maxPayloadSize {
 			toSend := min(maxPayloadSize, totalToSend-startInd)
-			bytesToSend := make([]byte, toSend)
 			startIdx := conn.sendNext
-			for i := uint(0); i < toSend; i++ {
-				bytesToSend[i] = conn.sendBuffer[conn.sendNext]
-				conn.sendNext = (conn.sendNext + 1) % bufferSize
-			}
+			conn.sendNext = (conn.sendNext + toSend) % bufferSize
 			msgToSend := &msgData{
+				isEmpty:  false,
 				start:    startIdx,
 				end:      conn.sendNext,
 				seqNum:   conn.currSeqNum,
 				flags:    header.TCPFlagAck,
 				attempts: 1,
 				timeSent: time.Now(),
-				isEmpty:  false,
 			}
 			conn.sendMsg(msgToSend, true)
 			conn.currSeqNum += uint32(toSend)
