@@ -34,14 +34,32 @@ IP packets were handled by the goroutine for the interface receiving the packet 
 
 ### Key data structure for representing connections
 
-
+To represent our connections, we used a `Socket` interface that was implemented by both a `TCPListener` struct and a `TCPConn` struct. There were several key components stored in the `TCPConn` struct. 
+- metadata for the connection itself (including state)
+- information for sending + receiving
+    - the buffers themselves (send and receive), and metadata for tracking position in the buffer
+        - to implement our circular buffer, we just use a regular list with functions for pointer math, as well as using the modulo operator to wrap around.
+    - early arrivals
+- information for retransmissions
+    - the retransmissions use a "queue" (quotations because it's just a list that we enqueue and dequeue from) of msgData pointers.
+        - msgData is a struct that stores the start/end position of the message in the send buffer, as well as flags for retransmission. This is the struct that gets passed in to our sendMsg function regardless of whether or not we are retransmitting.
 
 ### Use of goroutines and their interaction with each other and data structures
 
+To start, we have a few goroutine that are established from the vhost REPL:
+- goroutine that allows a listener to listen for connections
+- goroutine that handles sending files
+- goroutine that handles receiving files
 
+Within the TCP protocol itself, we have:
+- goroutine to handle retransmissions
+- goroutine to send data
+
+Almost every separate logic element (sending, receiving, retransmissions, state) has its own mutex as the several different goroutines all try to modify these same struct elements. We use some channels and syncConds to control the interaction between these goroutines, namely for signaling ACKs and when sending is (un)blocked. ZWP was also controlled by a channel.
 
 ### Reflection
 
+One thing that I think we did well was being adaptable when we realized a design choice we made earlier on in the project wasn't optimal. Early on, we weren't using the 4-tuple to identify connections, but quickly realized that this wouldn't work. We also didn't initially have a state machine, and quite late in the project we refactored to use a msgData struct everywhere instead of only having a struct for retransmissions, which made our code significantly cleaner. Of course if we had known all of these things at the start of the project, it would have made our process simpler as there would have been less refactoring. The last change mentioned (using the msgData) I believe significantly improved our performance, since we were no longer making a copy of data that was already stored inside of the send buffer every time we wanted to send + retransmit a message; we simply just indexed into the buffer whenever possible.
 
 
 ### Bugs
