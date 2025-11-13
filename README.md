@@ -1,4 +1,31 @@
-## IP
+# IP/TCP
+
+An RFC-compliant[^1][^2] implementation of IP/TCP over a virtual UDP link layer, implemented in Go for [CSCI 1680 (Computer Networks)](https://brown-csci1680.github.io/) at Brown University.
+
+[^1]: IP: [RFC 791](https://www.rfc-editor.org/rfc/rfc791)
+[^2]: TCP: [RFC 9293](https://datatracker.ietf.org/doc/html/rfc9293)
+
+## Requirements
+- `make`
+- `golang` v1.22+
+
+## Usage
+
+We provide two executables with command-line interfaces - a router (`vrouter`) and a host (`vhost`) - that demonstrate the functionality of the IP and TCP stack implementation. To build them, simply run `make` in the base directory. Running the executables requires a [`.lnx` configuration file](https://brown-csci1680.github.io/iptcp-docs/specs/lnx-files/), which specifies the network settings for a host or router. These configuration files can be independently created, or also generated from a `.json` file describing the settings of routers and hosts in a certain network. Example `.json` files can be found in [`nets/`](nets/); to convert one to multiple `.lnx` files, run `util/vnet_generate <JSON file> <output dir>`. 
+
+Once you have a `.lnx` configuration file, to run a router or a host run the following command:
+
+```
+./[vhost, vrouter] --config <config file>
+```
+
+You will now enter the CLI for either the host or router. To see the list of possible commands, type `help` and press Enter.
+
+To simultaneously run an entire network, run `util/vnet_run <dir>`, where `<dir>` is a directory containing `.lnx` configuration files for the network (such as those outputted from running `util/vnet_generate`). This will generate a `tmux` session with separate windows for all routers and hosts in the given network.
+
+The IP/TCP implementations are provided as libraries in [`pkg/`](pkg/), which can be imported and used in other programs. See the source code for `vrouter` and `vhost` in [`cmd/`](cmd/) for examples on how to construct your own IP/TCP stacks and the API that they export.
+
+## IP Design Choices
 
 ### Design and data structures
 
@@ -30,7 +57,7 @@ For each host, we ran one goroutine for each interface (running `interfaceListen
 
 IP packets were handled by the goroutine for the interface receiving the packet (see above). First, we checked if the interface was disabled, dropping the packet if so. Otherwise, we parsed the IP header, and then verified its checksum and that the TTL was not 0 (dropping the packet if the latter condition did not hold). We then checked if the packet was meant for the current host, checking if the destination IP of the packet matched that of any of the host's interfaces, and if so calling the appropriate packet-receiving handler for the packet's protocol number. Otherwise, we decremented the TTL of the packet, recomputed/restored its checksum, and then consulted the routing table to find the route to send the packet onwards to its destination IP.
 
-## TCP
+## TCP Design Choices
 
 ### Key data structure for representing connections
 
@@ -57,15 +84,6 @@ Within the TCP protocol itself, for each connection we create:
 - a goroutine running `sendData()` that continaully checks for new data to send in the send buffer and then sends it in MSS-sized chunks
 
 Almost every separate logic element (send/receive buffers, retransmission queue, state) has its own mutex, as the several different goroutines all try to modify these same struct elements. We use channels and condition variables to control the interaction between these goroutines, namely for signaling ACKs to update RTO for handling retranmissions; when there is data to send; and when the window size has been updated to exit ZWP.
-
-### Reflection
-
-One thing that I think we did well was being adaptable when we realized a design choice we made earlier on in the project wasn't optimal. Early on, we weren't using the 4-tuple to identify connections, but quickly realized that this wouldn't work. We also didn't initially have a state machine, and quite late in the project we refactored to use a msgData struct everywhere instead of only having a struct for retransmissions, which made our code significantly cleaner. Of course if we had known all of these things at the start of the project, it would have made our process simpler as there would have been less refactoring. The last change mentioned (using the msgData) I believe significantly improved our performance, since we were no longer making a copy of data that was already stored inside of the send buffer every time we wanted to send + retransmit a message; we simply just indexed into the buffer whenever possible.
-
-
-### Bugs
-
-No known ones! :)
 
 
 ### Peformance Evaluation and Annotations
